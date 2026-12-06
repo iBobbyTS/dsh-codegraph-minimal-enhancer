@@ -33,6 +33,12 @@ export function serverSectionName(server: string): string {
   return `mcp:${server}`
 }
 
+/**
+ * Name of the host section that lists every MCP resource server
+ * (`dsh-mcp-resources`, `## MCP resource servers`).
+ */
+export const RESOURCE_SERVERS_SECTION = 'mcp-resource-servers'
+
 /** Plugin name and the `MessageSourceMap` kind of the context this plugin injects. */
 export const SOURCE_KIND = 'codegraph-indexes'
 
@@ -108,6 +114,33 @@ export function planInjection(scan: IndexScan, lastVisible: string | undefined):
 export function withoutSection(presentation: PromptPresentation, name: string): PromptPresentation {
   if (!presentation.sections.some(section => section.name === name)) return presentation
   return { ...presentation, sections: presentation.sections.filter(section => section.name !== name) }
+}
+
+/**
+ * Remove one server from the host's "MCP resource servers" listing.
+ *
+ * That text is host-owned: a fixed sentence ending in a JSON array of sorted
+ * server names. Text of any other shape is returned unchanged, so a changed
+ * host template loses the hiding without ever corrupting the prompt.
+ *
+ * @param text - the section text as the host rendered it.
+ * @param server - the server name to drop.
+ * @returns the listing without that server, an empty string when it was the only
+ *   one, or the input when the listing does not name it or cannot be read.
+ */
+export function withoutResourceServer(text: string, server: string): string {
+  const match = /^(.*server argument: )(\[[^\n]*\])\.$/s.exec(text)
+  if (match === null) return text
+  let names: unknown
+  try {
+    names = JSON.parse(match[2])
+  } catch {
+    return text
+  }
+  if (!Array.isArray(names) || !names.every(name => typeof name === 'string')) return text
+  const kept = names.filter(name => name !== server)
+  if (kept.length === names.length) return text
+  return kept.length === 0 ? '' : `${match[1]}${JSON.stringify(kept)}.`
 }
 
 async function isDirectory(probe: DirectoryProbe, path: string, signal?: AbortSignal): Promise<boolean> {

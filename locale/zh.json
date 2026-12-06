@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "CodeGraph 索引",
-    "description": "在会话启动、上下文压缩之后以及索引集合变化时，宣布当前项目（根目录及直接子目录）下可用的 CodeGraph 索引，让模型知道 codegraph_explore 接受哪些 projectPath。没有任何索引的项目会从工具列表移除 codegraph_explore，并从系统提示中去掉该服务器的“MCP server”说明段落。MCP 服务器使用了别的别名时设置 toolName 与 serverName；不需要观察项目目录时把 watch 设为 false。关闭插件后两者在所有项目中恢复，公告停止。"
+    "description": "在会话启动、上下文压缩之后以及索引集合变化时，宣布当前项目（根目录及直接子目录）下可用的 CodeGraph 索引，让模型知道 codegraph_explore 接受哪些 projectPath。没有任何索引的项目会从工具列表移除 codegraph_explore，从系统提示中去掉该服务器的“MCP server”说明段落，并把它从 MCP 资源服务器列表中删除。MCP 服务器使用了别的别名时设置 toolName 与 serverName；不需要观察项目目录时把 watch 设为 false。关闭插件后这些内容在所有项目中恢复，公告停止。"
   }
 }

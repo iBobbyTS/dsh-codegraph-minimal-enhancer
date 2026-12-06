@@ -5,10 +5,12 @@ import {
   NO_INDEXES_TEXT,
   planInjection,
   renderIndexes,
+  RESOURCE_SERVERS_SECTION,
   scanIndexes,
   serverSectionName,
   SOURCE_KIND,
   visibleContextText,
+  withoutResourceServer,
   withoutSection,
 } from '../src/codegraph-indexes.ts'
 import * as plugin from '../src/index.ts'
@@ -72,8 +74,23 @@ test('exposes the plugin contract with documented defaults', () => {
   assert.deepEqual(plugin.Config({ toolName: 'custom__explore', serverName: 'graph', watch: false }), { toolName: 'custom__explore', serverName: 'graph', watch: false })
 })
 
-test('names the host section that carries one MCP server instructions', () => {
+test('names the host sections that carry one MCP server instructions and the resource-server listing', () => {
   assert.equal(serverSectionName('codegraph'), 'mcp:codegraph')
+  assert.equal(RESOURCE_SERVERS_SECTION, 'mcp-resource-servers')
+})
+
+test('drops the server from the host resource-server listing and keeps the host format', () => {
+  const sentence = '## MCP resource servers\n\nUse list_mcp_resources, list_mcp_resource_templates, or read_mcp_resource with one of these names as the server argument: '
+  const listed = `${sentence}["chrome_devtools","codegraph","external_subagent","rea"].`
+  assert.equal(withoutResourceServer(listed, 'codegraph'), `${sentence}["chrome_devtools","external_subagent","rea"].`)
+  assert.equal(withoutResourceServer(listed, 'other'), listed, 'an unlisted server leaves the listing untouched')
+  assert.equal(withoutResourceServer(`${sentence}["codegraph"].`, 'codegraph'), '', 'the only server removes the listing, as the host renders no servers')
+})
+
+test('leaves listing text of any other shape unchanged', () => {
+  for (const text of ['', 'server argument: ["codegraph"]', 'server argument: ["codegraph",].', 'Tools may name servers: ["codegraph"].', '## MCP resource servers']) {
+    assert.equal(withoutResourceServer(text, 'codegraph'), text)
+  }
 })
 
 test('drops only the named section from an assembled presentation', () => {

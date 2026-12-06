@@ -50,5 +50,6 @@ try {
   console.log('Verified isolated rebuild, external host imports, packed contents, and Host entry contract.')
 } finally {
   assert.ok(release.startsWith(realpathSync(scratchRoot) + '/check-dist-'))
-  rmSync(release, { recursive: true, force: true })
+  // Finder may drop a .DS_Store into the scratch directory while it is being removed.
+  rmSync(release, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
 }

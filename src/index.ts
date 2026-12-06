@@ -24,10 +24,12 @@ import type {} from '@deepseek-ai/dsh-working-directory'
 import Schema from '@deepseek-ai/schemastery'
 import {
   planInjection,
+  RESOURCE_SERVERS_SECTION,
   scanIndexes,
   serverSectionName,
   SOURCE_KIND,
   visibleContextText,
+  withoutResourceServer,
   withoutSection,
   type DirectoryProbe,
   type IndexScan,
@@ -95,7 +97,7 @@ interface ProjectWatch {
 export function apply(ctx: Context, config: Required<Config>): void {
   const probe: DirectoryProbe = ctx.fs
   const toolName = config.toolName
-  const sectionName = serverSectionName(config.serverName)
+  const instructionsSection = serverSectionName(config.serverName)
   const lifecycle = new AbortController()
 
   // ---- tool visibility ----
@@ -128,12 +130,19 @@ export function apply(ctx: Context, config: Required<Config>): void {
     ? HIDDEN_TOOL_REASON
     : undefined)
 
-  // The MCP client registers the server's instructions as one global section; an
-  // unindexed project would otherwise still read that the service is available.
-  ctx.on('system-prompt/assemble', async (assembly, context, next) => {
+  // The MCP client registers the server's instructions, and the resource runtime lists
+  // it among the resource servers, both as global sections; an unindexed project would
+  // otherwise still read that the service is available.
+  ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
     const presented = await next()
     if (context.agent === undefined || indexed.get(context.agent) !== false) return presented
-    return withoutSection(presented, sectionName)
+    const withoutInstructions = withoutSection(presented, instructionsSection)
+    const sections = withoutInstructions.sections.map(section => section.name === RESOURCE_SERVERS_SECTION
+      ? { ...section, text: withoutResourceServer(section.text, config.serverName) }
+      : section)
+    return sections.every((section, position) => section === withoutInstructions.sections[position])
+      ? withoutInstructions
+      : { ...withoutInstructions, sections }
   })
 
   // ---- scans ----
