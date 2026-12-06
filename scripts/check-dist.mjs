@@ -72,16 +72,12 @@ try {
     return new Proxy({}, { get: () => () => undefined })
   }
   const plugin = registration.factory(requireStub)
-  assert.deepEqual([...plugin.inject].sort(), ['locale', 'remote', 'remote.commands', 'slots'])
+  assert.deepEqual([...plugin.inject].sort(), ['locale', 'slots'])
   assert.equal(typeof plugin.apply, 'function')
 
   const injected = []
   const dictionaries = {}
   const notices = []
-  const commands = {
-    list: async () => ({ ok: true, value: [{ name: 'compact' }, { name: 'codegraph-init' }] }),
-    execute: async () => ({ ok: true, value: { result: { kind: 'success', text: 'created' } } }),
-  }
   const disposers = []
   plugin.apply({
     effect: callback => { const dispose = callback(); disposers.push(dispose); return dispose },
@@ -90,7 +86,6 @@ try {
       inject: (key, callback) => { injected.push([key, callback()]); return () => {} },
       register: (options, component) => ({ options, component }),
     },
-    remote: { commands },
   })
   assert.deepEqual(injected.map(([key]) => key), ['shell.overlay', 'conversation.input.overlay'])
   const [overlay, trigger] = injected.map(([, registered]) => registered)

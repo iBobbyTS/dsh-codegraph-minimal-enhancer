@@ -1,23 +1,22 @@
 /**
  * Browser half of dsh-codegraph: offering to create a missing index.
  *
- * The Host registers the session command `codegraph-init` for exactly the
- * sessions whose project has no index, so its presence in a session's command
- * list is the one fact this half needs. A session-scoped entry inside the
+ * The Host serves two routes of this plugin for exactly the sessions whose
+ * project has no index — one reports that fact, the other creates the index —
+ * so no filesystem fact is duplicated here. A session-scoped entry inside the
  * composer card asks the Host on every visit of a blank session — the "new
  * session" page — and once per page of a conversation that has started; while
- * the command is offered and
- * the user has not muted the project, one frame-wide `shell.overlay` entry
- * asks whether to create the index, closes itself after ten seconds, and runs
- * the command on "yes" — the command row in the conversation reports the
- * outcome, and the Host restores the tool and the announcement by itself.
+ * the project lacks an index and the user has not muted it, one frame-wide
+ * `shell.overlay` entry asks whether to create the index, closes itself after
+ * ten seconds, and calls the init route on "yes"; the Host restores the tool
+ * and the announcement by itself.
  *
  * @module dsh-codegraph/client
  */
 
 import { createElement as h, Fragment, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { createPromptSource, type MuteStorage, type Notice, type PromptSource } from './client-prompt.ts'
+import { createHttpRemote, createPromptSource, type MuteStorage, type Notice, type PromptSource } from './client-prompt.ts'
 
 /** Locale namespace of every visible string here; the dictionaries register under it. */
 export const NS = 'dsh-codegraph'
@@ -67,12 +66,11 @@ interface ClientContext {
     register(entry: SlotEntry, component: (props: never) => ReactNode): () => void
   }
   readonly locale: { register(ns: string, dictionaries: Record<string, Record<string, string>>): () => void }
-  readonly remote: { readonly commands: Parameters<typeof createPromptSource>[0] }
   effect(callback: () => () => void, label?: string): () => void
 }
 
-// `remote` grants access to its namespace properties; `remote.commands` waits for the Host's command Remote.
-export const inject = ['slots', 'locale', 'remote', 'remote.commands']
+// The two Host routes are reached with the page's own `fetch`; no Remote service is needed.
+export const inject = ['slots', 'locale']
 
 const DICTIONARIES: Record<string, Record<string, string>> = {
   en: {
@@ -369,7 +367,7 @@ export function apply(ctx: ClientContext): void {
     return () => { tag.remove() }
   }, 'dsh-codegraph: prompt styles')
   const storage: MuteStorage | undefined = typeof localStorage === 'undefined' ? undefined : localStorage
-  const prompt = createPromptSource(ctx.remote.commands, storage)
+  const prompt = createPromptSource(createHttpRemote(), storage)
   ctx.effect(() => ctx.slots.inject('shell.overlay', () => ctx.slots.register({
     name: 'shell.overlay', id: 'codegraph.init-prompt', locale: NS,
     inject: () => ({

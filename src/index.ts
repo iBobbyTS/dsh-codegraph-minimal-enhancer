@@ -9,22 +9,26 @@
  * the server's `### MCP server` instructions from the system prompt; host
  * filesystem watchers keep that decision current while sessions stay open.
  *
- * Such a project also offers a session command that creates the index: the
- * Web half asks the user with a transient prompt and runs it, and the command
- * presence in the session's command list is what tells that half to ask.
+ * Such a project is also offered, through two routes on the composition's web
+ * server that the connection service fences like every other browser call: one
+ * reports whether a session's project holds an index, the other creates it
+ * there. The Web half asks the user with a transient prompt and calls them;
+ * no command or tool is added to the session.
  *
  * @module dsh-codegraph
  */
 
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
-import type { CommandDefinition, CommandResult } from '@deepseek-ai/dsh-commands'
+import type {} from '@deepseek-ai/dsh-client-connection'
 import type { FsTarget } from '@deepseek-ai/dsh-fs'
+import type {} from '@deepseek-ai/dsh-host-webserver'
 import { createUserMessage, type ContextFormed, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { SandboxExecutionPolicy } from '@deepseek-ai/dsh-sandbox'
-import type {} from '@deepseek-ai/dsh-session'
+import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
@@ -48,6 +52,7 @@ import {
   type DirectoryProbe,
   type IndexScan,
 } from './codegraph-indexes.ts'
+import { INIT_PATH, STATUS_PATH, type InitResponse, type StatusResponse } from './shared.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -67,8 +72,6 @@ export interface Config {
   serverName?: string
   /** Watch project directories so index changes reach open sessions; otherwise they apply when an agent is created. */
   watch?: boolean
-  /** Session command, offered only while the project has no index, that creates the index. */
-  initCommand?: string
   /** CodeGraph CLI that creates the index; an absolute path when the Harness process cannot find it on PATH. */
   codegraphCommand?: string
 }
@@ -80,8 +83,6 @@ export const Config = Schema.object({
     .description('MCP server alias whose "### MCP server" instructions unindexed projects lose as well'),
   watch: Schema.boolean().default(true)
     .description('Watch project directories so index changes reach open sessions'),
-  initCommand: Schema.string().default('codegraph-init')
-    .description('Session command, offered only while the project has no index, that creates the index'),
   codegraphCommand: Schema.string().default('codegraph')
     .description('CodeGraph CLI that creates the index; an absolute path when the Harness process cannot find it on PATH'),
 })
@@ -94,8 +95,8 @@ const RESCAN_DELAY_MS = 100
 const COMMAND_OUTPUT_BYTES = 16 * 1024
 /** Grace period a spawned command receives to exit after a termination signal. */
 const COMMAND_GRACE_MS = 5000
-/** Summary of the init command as the session's command menu shows it; the Host side has no locale. */
-const INIT_COMMAND_DESCRIPTION = 'Create the CodeGraph index in this project (在项目根目录创建 CodeGraph 索引)'
+/** Request bodies of the routes are tiny JSON objects; anything larger is hostile. */
+const MAX_BODY_BYTES = 64 * 1024
 /** Directories under the user's home where user-installed CLIs commonly live. */
 const USER_BIN_DIRECTORIES = ['.local/bin', '.cargo/bin', 'go/bin']
 /** System-wide directories outside the PATH a GUI-launched process inherits. */
@@ -138,14 +139,8 @@ export function apply(ctx: Context, config: Required<Config>): void {
   const indexed = new WeakMap<Agent, boolean>()
   /** Live `tools.restrict` disposers, one per masked agent. */
   const masks = new Map<Agent, () => void>()
-  /** Live agent-scoped registrations of the init command, one per unindexed agent. */
-  const prompts = new Map<Agent, () => void>()
-  /** Whether the missing command registry was already reported. */
-  let promptless = false
-
   const syncMask = (agent: Agent, hasIndex: boolean): void => {
     indexed.set(agent, hasIndex)
-    syncPrompt(agent, hasIndex)
     const mask = masks.get(agent)
     if (hasIndex) {
       mask?.()
@@ -367,38 +362,6 @@ export function apply(ctx: Context, config: Required<Config>): void {
   // ---- index creation ----
 
   /**
-   * Offer or withdraw the init command for one agent.
-   *
-   * Registered through the agent's own context, the command is scoped to that
-   * session: it appears in the session's command list only while the project
-   * has no index, which is also the fact the Web half asks the user about.
-   */
-  const syncPrompt = (agent: Agent, hasIndex: boolean): void => {
-    const registered = prompts.get(agent)
-    if (hasIndex) {
-      registered?.()
-      prompts.delete(agent)
-      return
-    }
-    if (registered !== undefined) return
-    // `get` reads the registry without the inject requirement and hands back a face whose
-    // caller is the agent's own context, which is what scopes the registration.
-    const registry = agent.ctx.get('commands')
-    if (registry === undefined) {
-      if (!promptless) {
-        promptless = true
-        ctx.logger.warn('dsh-codegraph: no commands service is composed; sessions cannot be offered to create an index')
-      }
-      return
-    }
-    try {
-      prompts.set(agent, registry.register(initCommand))
-    } catch (error: unknown) {
-      ctx.logger.warn(`dsh-codegraph: could not offer "${config.initCommand}" to one session: ${describe(error)}`)
-    }
-  }
-
-  /**
    * Locate a CLI for a process that may not have inherited the user's shell PATH.
    *
    * A GUI-launched Harness often lacks the directories user-installed tools
@@ -446,14 +409,14 @@ export function apply(ctx: Context, config: Required<Config>): void {
   }
 
   /**
-   * The init command handler: create the index where the session works, keep
-   * it out of Git, and let every agent in that project resolve the tool and
-   * the announcement again.
+   * The init route's work: create the index where the session works, keep it
+   * out of Git, and let every agent in that project resolve the tool and the
+   * announcement again. The answer tells the page whether the index exists now.
    */
-  const createIndex = async (agent: Agent, signal: AbortSignal): Promise<CommandResult> => {
+  const createIndex = async (agent: Agent, signal: AbortSignal): Promise<InitResponse> => {
     const subprocess = ctx.get('subprocess')
     if (subprocess === undefined) {
-      return { kind: 'error', text: 'CodeGraph index was not created: this Harness composition provides no subprocess service.' }
+      return { ok: false, message: 'This Harness composition provides no subprocess service.' }
     }
     const cwd = ctx.workingDirectory.get(agent.session)
     const control = AbortSignal.any([lifecycle.signal, signal])
@@ -472,23 +435,123 @@ export function apply(ctx: Context, config: Required<Config>): void {
           await ctx.fs.writeText(ignore, content, undefined, control, policy)
         },
       }, { command: [config.codegraphCommand], cwd }, control)
-      if (outcome.kind === 'created') refreshAgents()
-      return { kind: outcome.kind === 'created' ? 'success' : 'error', text: renderInitResult(outcome, cwd) }
+      if (outcome.kind !== 'created') return { ok: false, message: renderInitResult(outcome, cwd) }
+      refreshAgents()
+      return { ok: true }
     } catch (error: unknown) {
       const reason = describe(error)
       const hint = /not found on PATH|not an executable file/u.test(reason)
         ? ' Set codegraphCommand to the absolute path of the CodeGraph CLI.'
         : ''
-      return { kind: 'error', text: `CodeGraph index was not created: ${reason}${hint}` }
+      return { ok: false, message: `${reason}${hint}` }
     }
   }
 
-  /** The command definition; the agent arrives with each invocation, so one object serves every session. */
-  const initCommand: CommandDefinition = {
-    name: config.initCommand,
-    description: INIT_COMMAND_DESCRIPTION,
-    handler: ({ agent, signal }) => createIndex(agent, signal),
+  // ---- routes for the Web half ----
+
+  /** JSON response; both answers are live facts of one Session, so nothing is cached. */
+  const sendJson = (res: ServerResponse, status: number, payload: unknown): void => {
+    res.statusCode = status
+    res.setHeader('content-type', 'application/json; charset=utf-8')
+    res.setHeader('cache-control', 'no-store')
+    res.end(JSON.stringify(payload))
   }
+
+  /** Refuse a method the route does not serve. */
+  const sendMethodNotAllowed = (res: ServerResponse, allow: 'GET' | 'POST'): void => {
+    res.statusCode = 405
+    res.setHeader('allow', allow)
+    res.end()
+  }
+
+  /** The live agent a request names; a malformed or unknown Session is answered and yields undefined. */
+  const agentOf = (res: ServerResponse, sessionId: unknown): Agent | undefined => {
+    if (typeof sessionId !== 'string' || sessionId === '') {
+      sendJson(res, 400, { code: 'bad-request', message: 'the request must name one session' })
+      return undefined
+    }
+    const agent = ctx.agents.get(sessionId as SessionId)
+    if (agent === undefined) sendJson(res, 404, { code: 'not-found', message: `no live agent for session ${sessionId}` })
+    return agent
+  }
+
+  /** Read a small JSON request body; null when it is not JSON or exceeds the ceiling. */
+  const readJsonBody = async (req: IncomingMessage): Promise<unknown | null> => {
+    const chunks: Buffer[] = []
+    let size = 0
+    for await (const chunk of req as AsyncIterable<Buffer>) {
+      size += chunk.byteLength
+      // Drain the remainder so the refusal is a readable response, not a socket cut.
+      if (size > MAX_BODY_BYTES) {
+        req.resume()
+        return null
+      }
+      chunks.push(chunk)
+    }
+    try {
+      return JSON.parse(Buffer.concat(chunks, size).toString('utf8'))
+    } catch {
+      return null
+    }
+  }
+
+  // The page reaches the plugin through two routes on the composition's web server, admitted by
+  // the connection service exactly like its other calls (Host/Origin fence and login credential).
+  // The scope opens once both services are up and closes with them; a composition without them
+  // (a headless Host) has no page to ask, and the announcement and the tool mask work as before.
+  ctx.inject(['webServer', 'connection'], (scope) => {
+    /** Apply the fence every route starts with; true when the request was answered with a refusal. */
+    const rejected = (req: IncomingMessage, res: ServerResponse): boolean => {
+      const rejection = scope.connection.requestRejection(req)
+      if (rejection === undefined) return false
+      res.statusCode = rejection
+      res.end()
+      return true
+    }
+    scope.effect(() => scope.webServer.register({
+      kind: 'exact', path: STATUS_PATH,
+      handler: async (req, res) => {
+        if (rejected(req, res)) return
+        if (req.method !== 'GET') {
+          sendMethodNotAllowed(res, 'GET')
+          return
+        }
+        const agent = agentOf(res, new URL(String(req.url), 'http://localhost').searchParams.get('sessionId'))
+        if (agent === undefined) return
+        // An agent whose first scan failed is judged again rather than reported as unindexed.
+        if (indexed.get(agent) === undefined) await refreshAgent(agent)
+        const response: StatusResponse = { indexed: indexed.get(agent) === true }
+        sendJson(res, 200, response)
+      },
+    }), `dsh-codegraph: GET ${STATUS_PATH}`)
+    scope.effect(() => scope.webServer.register({
+      kind: 'exact', path: INIT_PATH,
+      handler: async (req, res) => {
+        if (rejected(req, res)) return
+        if (req.method !== 'POST') {
+          sendMethodNotAllowed(res, 'POST')
+          return
+        }
+        let body: unknown | null
+        try {
+          body = await readJsonBody(req)
+        } catch {
+          // Swallows connection errors mid-body: there is nobody left to answer precisely.
+          return
+        }
+        if (body === null) {
+          sendJson(res, 400, { code: 'bad-request', message: 'the body must be a small JSON object naming "sessionId"' })
+          return
+        }
+        const agent = agentOf(res, typeof body === 'object' && body !== null ? (body as { sessionId?: unknown }).sessionId : undefined)
+        if (agent === undefined) return
+        // A page that goes away while the CLI runs cancels the creation.
+        const cancel = new AbortController()
+        res.on('close', () => { if (!res.writableEnded) cancel.abort() })
+        sendJson(res, 200, await createIndex(agent, cancel.signal))
+      },
+    }), `dsh-codegraph: POST ${INIT_PATH}`)
+  })
 
   // ---- wiring ----
 
@@ -505,8 +568,6 @@ export function apply(ctx: Context, config: Required<Config>): void {
   ctx.on('agent/disposed', ({ agent }) => {
     masks.get(agent)?.()
     masks.delete(agent)
-    prompts.get(agent)?.()
-    prompts.delete(agent)
     pruneProjects()
   }, { global: true })
 
@@ -540,8 +601,6 @@ export function apply(ctx: Context, config: Required<Config>): void {
     lifecycle.abort(new Error('dsh-codegraph disposed'))
     for (const dispose of masks.values()) dispose()
     masks.clear()
-    for (const dispose of prompts.values()) dispose()
-    prompts.clear()
     for (const cwd of [...projects.keys()]) void closeProject(cwd)
   }, 'dsh-codegraph: release tool masks and directory watchers')
 

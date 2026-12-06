@@ -1,28 +1,78 @@
 /**
  * Decision logic of the browser prompt that offers to create a missing index.
  *
- * Free of React and DOM globals: the two `remote.commands` calls and the
- * mute memory are reached through small injected surfaces, so the decisions
- * are testable in Node. `src/client.ts` renders what this module publishes.
+ * Free of React and DOM globals: the two Host routes and the mute memory are
+ * reached through small injected surfaces, so the decisions are testable in
+ * Node. `src/client.ts` renders what this module publishes.
  *
  * @module dsh-codegraph/client-prompt
  */
 
-/** Command the Host offers while the project has no index. */
-export const INIT_COMMAND = 'codegraph-init'
+import { INIT_ROUTE, STATUS_ROUTE, type InitResponse, type StatusResponse } from './shared.ts'
+
 /** Storage key of the projects the user asked not to be reminded about. */
 export const MUTE_KEY = 'dsh-codegraph.mutedProjects'
 const LOG_PREFIX = '[dsh-codegraph]'
 
-/** Settled Remote call; the Host folds a transport failure into the error branch. */
+/** Settled route call; the adapter folds a transport failure into the error branch. */
 export type RemoteResult<T> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly error: { readonly code: string; readonly message: string } }
 
-/** The two `remote.commands` methods the prompt calls. */
-export interface CommandsRemote {
-  list(sessionId: string): Promise<RemoteResult<readonly { readonly name: string }[]>>
-  execute(sessionId: string, line: string, attachments: readonly never[]): Promise<RemoteResult<{ readonly result: { readonly kind: 'success' | 'error'; readonly text?: string } } | undefined>>
+/** The two Host routes the prompt calls. */
+export interface InitRemote {
+  /** Whether the project of the Session holds an index. */
+  status(sessionId: string): Promise<RemoteResult<StatusResponse>>
+  /** Create the index of the Session's project; the Host names a failure. */
+  init(sessionId: string): Promise<RemoteResult<InitResponse>>
+}
+
+/** `fetch` as the page provides it; injected so the adapter is testable in Node. */
+export type Fetcher = (input: string, init?: RequestInit) => Promise<Response>
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null
+
+/**
+ * Call the plugin's two routes on the Host's web server.
+ *
+ * The page is same-origin with the Host, so its requests carry the login
+ * credential every Host call carries and pass the same Host/Origin fence. A
+ * refused or malformed answer lands in the error branch; only a network
+ * failure rejects, which the prompt reports as an unreachable Harness.
+ *
+ * @param fetcher - the page's `fetch`.
+ * @returns the routes as typed methods.
+ */
+export function createHttpRemote(fetcher: Fetcher = (input, init) => fetch(input, init)): InitRemote {
+  const call = async <T>(route: string, init: RequestInit | undefined, accept: (value: unknown) => T | undefined): Promise<RemoteResult<T>> => {
+    const response = await fetcher(route, init)
+    if (!response.ok) {
+      return { ok: false, error: { code: `http/${response.status}`, message: await response.text() } }
+    }
+    let value: unknown
+    try {
+      value = await response.json()
+    } catch {
+      value = undefined
+    }
+    const accepted = accept(value)
+    return accepted === undefined
+      ? { ok: false, error: { code: 'dsh-codegraph/bad-response', message: `unexpected answer from ${route}` } }
+      : { ok: true, value: accepted }
+  }
+  return {
+    status: sessionId => call(`${STATUS_ROUTE}?sessionId=${encodeURIComponent(sessionId)}`, { headers: { accept: 'application/json' } }, value =>
+      isRecord(value) && typeof value.indexed === 'boolean' ? { indexed: value.indexed } : undefined),
+    init: sessionId => call(INIT_ROUTE, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId }),
+    }, value => {
+      if (!isRecord(value) || typeof value.ok !== 'boolean') return undefined
+      const text = typeof value.message === 'string' ? value.message : undefined
+      return text === undefined ? { ok: value.ok } : { ok: value.ok, message: text }
+    }),
+  }
 }
 
 /** The part of Web Storage the mute memory needs. */
@@ -53,7 +103,7 @@ export interface PromptSource {
    * every visit; a conversation that has started at most once per activation.
    */
   readonly check: (sessionId: string, cwd: string | undefined, blank: boolean) => void
-  /** Run the init command for the prompted session and publish its outcome. */
+  /** Create the index for the prompted session and publish the outcome. */
   readonly confirm: () => Promise<void>
   /** Close the prompt; the next session may ask again. */
   readonly decline: () => void
@@ -86,12 +136,12 @@ function muteProject(storage: MuteStorage | undefined, project: string): void {
   }
 }
 
-/** Await a Remote call; only a local assembly fault rejects, which leaves the outcome unknown. */
+/** Await a route call; only a local assembly fault rejects, which leaves the outcome unknown. */
 async function settle<T>(call: () => Promise<T>): Promise<T | undefined> {
   try {
     return await call()
   } catch (error: unknown) {
-    console.error(LOG_PREFIX, 'command call failed before reaching the Harness', error)
+    console.error(LOG_PREFIX, 'route call failed before reaching the Harness', error)
     return undefined
   }
 }
@@ -99,18 +149,18 @@ async function settle<T>(call: () => Promise<T>): Promise<T | undefined> {
 /**
  * Create the prompt state for one plugin activation.
  *
- * The Host's command list already encodes whether the project lacks an index,
- * so no filesystem fact is duplicated here. A blank session — the "new session"
- * page, which the Host reuses for every "new session" of a project — is asked
- * on every visit; a conversation that has started is asked once per activation.
- * A muted project, a failed list call, or a session without the command
- * publishes nothing.
+ * The Host's answer about the project already encodes whether an index is
+ * missing, so no filesystem fact is duplicated here. A blank session — the
+ * "new session" page, which the Host reuses for every "new session" of a
+ * project — is asked on every visit; a conversation that has started is asked
+ * once per activation. A muted project, a failed status call, or an indexed
+ * project publishes nothing.
  *
- * @param commands - the Host's command Remote.
+ * @param remote - the plugin's two Host routes.
  * @param storage - where the muted projects persist; undefined disables muting.
  * @returns the observable notice and the actions the entries call.
  */
-export function createPromptSource(commands: CommandsRemote, storage: MuteStorage | undefined): PromptSource {
+export function createPromptSource(remote: InitRemote, storage: MuteStorage | undefined): PromptSource {
   let notice: Notice | null = null
   let seq = 0
   const listeners = new Set<() => void>()
@@ -130,12 +180,12 @@ export function createPromptSource(commands: CommandsRemote, storage: MuteStorag
     asked.add(sessionId)
     const project = cwd ?? sessionId
     if (mutedProjects(storage).includes(project)) return
-    void settle(() => commands.list(sessionId)).then(listed => {
-      if (listed === undefined || !listed.ok) {
-        console.error(LOG_PREFIX, `could not read the command list of session ${sessionId}; no index prompt is shown`, listed === undefined ? undefined : listed.error)
+    void settle(() => remote.status(sessionId)).then(status => {
+      if (status === undefined || !status.ok) {
+        console.error(LOG_PREFIX, `could not read the index state of session ${sessionId}; no index prompt is shown`, status === undefined ? undefined : status.error)
         return
       }
-      if (!listed.value.some(command => command.name === INIT_COMMAND)) return
+      if (status.value.indexed) return
       publish({ kind: 'prompt', seq: ++seq, sessionId, project })
     })
   }
@@ -151,19 +201,15 @@ export function createPromptSource(commands: CommandsRemote, storage: MuteStorag
     if (notice?.kind !== 'prompt') return
     const { sessionId, project } = notice
     publish({ kind: 'creating', seq: ++seq, project })
-    const executed = await settle(() => commands.execute(sessionId, `/${INIT_COMMAND}`, []))
-    if (executed === undefined) {
+    const created = await settle(() => remote.init(sessionId))
+    if (created === undefined) {
       publish({ kind: 'failed', seq: ++seq, message: 'the Harness could not be reached' })
-    } else if (!executed.ok) {
-      publish({ kind: 'failed', seq: ++seq, message: `${executed.error.code}: ${executed.error.message}` })
-    } else if (executed.value === undefined) {
-      // No such command: the Host stopped offering it because an index appeared meanwhile.
-      publish(null)
+    } else if (!created.ok) {
+      publish({ kind: 'failed', seq: ++seq, message: `${created.error.code}: ${created.error.message}` })
+    } else if (!created.value.ok) {
+      publish({ kind: 'failed', seq: ++seq, message: created.value.message ?? 'the Host reported an error' })
     } else {
-      const { result } = executed.value
-      publish(result.kind === 'success'
-        ? { kind: 'created', seq: ++seq }
-        : { kind: 'failed', seq: ++seq, message: result.text ?? 'the command reported an error' })
+      publish({ kind: 'created', seq: ++seq })
     }
   }
 

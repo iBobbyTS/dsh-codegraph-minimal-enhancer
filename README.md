@@ -4,7 +4,7 @@
 
 ## 兼容性
 
-已验证：DSH 0.2.2-rc.5。Desktop 实测：安装后经 HMR 自动挂载，Config 架构与默认值正确；无索引项目的会话中 `mcp__codegraph__codegraph_explore` 已从该会话 agent 的工具列表移除，系统提示不再含 `MCP server: codegraph` 段落；浮窗与触发器两条 Client entry 已在运行中的页面注册。同版本隔离 web Host 中实测了完整流程：新会话弹出浮窗（10 秒自动关闭），点“是”后 `codegraph init` 成功、`.gitignore` 追加 `.codegraph` 并单文件提交、Host 撤回命令（工具与公告随之恢复），“否，不再提醒”在刷新后保持安静。源码与自动化检查：类型检查、单元测试、隔离重建与打包检查。尚未在 Desktop 实测：浮窗的视觉呈现、有索引项目中的公告注入、压缩后的重新注入，以及目录变化触发的实时更新。需要 Node.js 22 或更高版本（Desktop 自带 runtime 为 24）。工具名或会话目录事件在 0.2.3 中有变化，`engines.dsh` 限定 `>=0.2.2-rc.5 <0.2.3`。
+已验证：DSH 0.2.2-rc.5。Desktop 实测：安装后经 HMR 自动挂载，Config 架构与默认值正确；无索引项目的会话中 `mcp__codegraph__codegraph_explore` 已从该会话 agent 的工具列表移除，系统提示不再含 `MCP server: codegraph` 段落；浮窗与触发器两条 Client entry 已在运行中的页面注册。同版本隔离 web Host 中实测了完整流程：新会话弹出浮窗（10 秒自动关闭），点“是”后 `codegraph init` 成功、`.gitignore` 追加 `.codegraph` 并单文件提交、随后 Host 恢复工具与公告，页面再询问时得到“已有索引”、不再弹出，“否，不再提醒”在刷新后保持安静。源码与自动化检查：类型检查、单元测试、隔离重建与打包检查。尚未在 Desktop 实测：浮窗的视觉呈现、有索引项目中的公告注入、压缩后的重新注入，以及目录变化触发的实时更新。需要 Node.js 22 或更高版本（Desktop 自带 runtime 为 24）。工具名或会话目录事件在 0.2.3 中有变化，`engines.dsh` 限定 `>=0.2.2-rc.5 <0.2.3`。
 
 ## 行为
 
@@ -22,14 +22,14 @@ CodeGraph indexes: ./, backend/, frontend/
 
 ### 创建索引
 
-没有索引的项目里，Host 端只给该会话注册一个会话级命令 `/codegraph-init`（它同时出现在斜杠命令菜单里）。Web 端据此判断：每次进入这类项目的新会话页（空白会话，"新会话"按钮复用的就是它）时，在窗口顶部弹出一个 10 秒后自动关闭的浮窗，询问是否在项目根目录创建索引，不打断 agent 运行。已经开始对话的会话每次打开页面只问一次：
+没有索引的项目里，Web 端每次进入这类项目的新会话页（空白会话，"新会话"按钮复用的就是它）时先向 Host 询问该项目是否已有索引，没有则在窗口顶部弹出一个 10 秒后自动关闭的浮窗，询问是否在项目根目录创建索引，不打断 agent 运行。已经开始对话的会话每次打开页面只问一次。询问和创建走本插件在宿主 web 服务器上注册的两个路由（`GET /dsh-codegraph/status`、`POST /dsh-codegraph/init`），与页面其它宿主调用一样经过 connection 的 Host/Origin 校验和登录凭证；插件不注册任何斜杠命令或工具。
 
-- **是**：执行 `codegraph init --yes <项目目录>`；成功后把 `.codegraph` 加入项目根目录的 `.gitignore`（文件不存在则创建，已包含则不改动），并在 Git 工作区内只提交这一个文件（`chore: ignore .codegraph`）；随后重新扫描——该项目的所有会话恢复 `codegraph_explore` 工具与说明段落，下一个 step 注入 `CodeGraph indexes: ./`。命令行和结果以一条命令记录出现在会话里，浮窗显示结果。
+- **是**：执行 `codegraph init --yes <项目目录>`；成功后把 `.codegraph` 加入项目根目录的 `.gitignore`（文件不存在则创建，已包含则不改动），并在 Git 工作区内只提交这一个文件（`chore: ignore .codegraph`）；随后重新扫描——该项目的所有会话恢复 `codegraph_explore` 工具与说明段落，下一个 step 注入 `CodeGraph indexes: ./`。整个过程不经过模型，浮窗显示结果。
 - **否**：关闭浮窗；下次再点"新会话"（或回到那个空白会话）时再问。
 - **否，不再提醒**：按项目目录记在当前浏览器的 localStorage 中，之后该项目的会话不再询问。
 - 10 秒内未操作视同"否"；键盘焦点进入浮窗时计时暂停。
 
-浮窗文本随界面语言切换（中/英）；命令说明和命令结果由 Host 生成，为英文。`codegraph` 需要能被 Harness 进程找到：从 Dock/Finder 启动的 Desktop 往往没有用户 shell 的 PATH，插件会在默认 PATH 之外再尝试 `~/.local/bin`、`~/.cargo/bin`、`~/go/bin`、`/opt/homebrew/bin`、`/usr/local/bin`；仍找不到时，在插件配置里把 `codegraphCommand` 设为可执行文件的绝对路径。
+浮窗文本随界面语言切换（中/英）；失败原因由 Host 生成，为英文。`codegraph` 需要能被 Harness 进程找到：从 Dock/Finder 启动的 Desktop 往往没有用户 shell 的 PATH，插件会在默认 PATH 之外再尝试 `~/.local/bin`、`~/.cargo/bin`、`~/go/bin`、`/opt/homebrew/bin`、`/usr/local/bin`；仍找不到时，在插件配置里把 `codegraphCommand` 设为可执行文件的绝对路径。
 
 ## 安装
 
@@ -48,7 +48,6 @@ Desktop 运行中安装的新插件通常由 HMR 直接激活，在 **插件** �
 | `toolName` | `mcp__codegraph__codegraph_explore` | 无索引项目里要移除的工具的注册名 |
 | `serverName` | `codegraph` | MCP 服务器别名；其 `### MCP server` 说明段落一并移除 |
 | `watch` | `true` | 观察项目目录，使索引变化在会话打开期间生效 |
-| `initCommand` | `codegraph-init` | 无索引项目里注册的会话命令名；浮窗也据此判断是否询问 |
 | `codegraphCommand` | `codegraph` | 创建索引的 CodeGraph CLI；Harness 进程找不到时填绝对路径 |
 
 ## 开发
@@ -68,5 +67,7 @@ pnpm check
 - 工具移除按 agent 作用域进行，不同项目目录的会话互不影响。
 - 资源服务器列表的改写依赖 rc.5 `dsh-mcp-resources` 的段落文本格式；模板不匹配时原样保留，只会失去隐藏，不影响提示内容。
 - "否，不再提醒"只记在当前浏览器/WebView 的 localStorage 中，按项目目录区分，不随 Profile 同步。
-- 创建索引时 `.gitignore` 的提交只包含这一个文件；Git 未配置身份、文件本身被忽略等情况下索引仍会创建，命令结果会说明提交失败或跳过的原因。不是 Git 工作区时只更新 `.gitignore`，不提交。
-- 会话命令在 Host 端执行期间若页面断开，宿主会中止该命令；索引目录可能只写入了一部分，再次执行即可。
+- 创建索引时 `.gitignore` 的提交只包含这一个文件；Git 未配置身份、文件本身被忽略等情况下索引仍会创建，浮窗会说明提交失败或跳过的原因。不是 Git 工作区时只更新 `.gitignore`，不提交。
+- 创建索引在 Host 端执行期间若页面断开，宿主会中止它；索引目录可能只写入了一部分，再次执行即可。
+- 两个路由依赖宿主的 web 服务器与 connection 服务；没有它们的组合（例如 headless）里不会弹出浮窗，公告与工具隐藏照常工作。
+- 在同一个空白会话页上不离开、直接再点"新会话"，宿主复用该会话且页面没有变化，不会重新询问；切到别的会话再回来则会。
