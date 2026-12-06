@@ -1,0 +1,30 @@
+# 依赖与包管理器
+node_modules/
+.pnpm-store/
+*.tgz
+
+# 日志
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# 任务工作目录：计划、临时文件、日志、隔离 Profile、本地 pnpm 存储
+.agent-work/
+
+# 并行 worktree
+/git-worktree/
+
+# 构建缓存与临时产物（lib/ 是随包交付的运行产物，必须保留在版本库中）
+/dist/
+*.tsbuildinfo
+
+# 系统与编辑器
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# 本地环境与密钥
+.env
+.env.*
+!.env.example

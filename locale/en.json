@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "CodeGraph indexes",
+    "description": "Announces the CodeGraph indexes under the session's project (its root and direct subdirectories) when a session starts, after a context compaction, and whenever the set changes, so the model knows which projectPath values codegraph_explore accepts. Projects without any index lose codegraph_explore from their tools. Set toolName when the MCP server is registered under another alias, or watch to false to stop observing project directories. Turning the plugin off restores the tool everywhere and stops the announcements."
+  }
+}
