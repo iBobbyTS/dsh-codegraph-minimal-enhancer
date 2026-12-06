@@ -9,19 +9,33 @@
  * the server's `### MCP server` instructions from the system prompt; host
  * filesystem watchers keep that decision current while sessions stay open.
  *
+ * Such a project also offers a session command that creates the index: the
+ * Web half asks the user with a transient prompt and runs it, and the command
+ * presence in the session's command list is what tells that half to ask.
+ *
  * @module dsh-codegraph
  */
 
-import { join } from 'node:path'
+import { homedir } from 'node:os'
+import { delimiter, isAbsolute, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
+import type { CommandDefinition, CommandResult } from '@deepseek-ai/dsh-commands'
 import type { FsTarget } from '@deepseek-ai/dsh-fs'
 import { createUserMessage, type ContextFormed, type UserMessage } from '@deepseek-ai/dsh-llm'
+import type { SandboxExecutionPolicy } from '@deepseek-ai/dsh-sandbox'
 import type {} from '@deepseek-ai/dsh-session'
+import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import Schema from '@deepseek-ai/schemastery'
+import {
+  IGNORE_FILE,
+  initProject,
+  renderInitResult,
+  type CommandRunner,
+} from './codegraph-init.ts'
 import {
   planInjection,
   RESOURCE_SERVERS_SECTION,
@@ -53,6 +67,10 @@ export interface Config {
   serverName?: string
   /** Watch project directories so index changes reach open sessions; otherwise they apply when an agent is created. */
   watch?: boolean
+  /** Session command, offered only while the project has no index, that creates the index. */
+  initCommand?: string
+  /** CodeGraph CLI that creates the index; an absolute path when the Harness process cannot find it on PATH. */
+  codegraphCommand?: string
 }
 
 export const Config = Schema.object({
@@ -62,12 +80,26 @@ export const Config = Schema.object({
     .description('MCP server alias whose "### MCP server" instructions unindexed projects lose as well'),
   watch: Schema.boolean().default(true)
     .description('Watch project directories so index changes reach open sessions'),
+  initCommand: Schema.string().default('codegraph-init')
+    .description('Session command, offered only while the project has no index, that creates the index'),
+  codegraphCommand: Schema.string().default('codegraph')
+    .description('CodeGraph CLI that creates the index; an absolute path when the Harness process cannot find it on PATH'),
 })
 
 /** Reason a stale call of the hidden tool receives. */
 const HIDDEN_TOOL_REASON = 'CodeGraph exploration is unavailable: this project has no .codegraph index.'
 /** Burst coalescing before a watcher notification re-reads a project. */
 const RESCAN_DELAY_MS = 100
+/** Output kept per stream of a command the init flow runs, for the text that reports a failure. */
+const COMMAND_OUTPUT_BYTES = 16 * 1024
+/** Grace period a spawned command receives to exit after a termination signal. */
+const COMMAND_GRACE_MS = 5000
+/** Summary of the init command as the session's command menu shows it; the Host side has no locale. */
+const INIT_COMMAND_DESCRIPTION = 'Create the CodeGraph index in this project (在项目根目录创建 CodeGraph 索引)'
+/** Directories under the user's home where user-installed CLIs commonly live. */
+const USER_BIN_DIRECTORIES = ['.local/bin', '.cargo/bin', 'go/bin']
+/** System-wide directories outside the PATH a GUI-launched process inherits. */
+const SYSTEM_BIN_DIRECTORIES = ['/opt/homebrew/bin', '/usr/local/bin']
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -106,9 +138,14 @@ export function apply(ctx: Context, config: Required<Config>): void {
   const indexed = new WeakMap<Agent, boolean>()
   /** Live `tools.restrict` disposers, one per masked agent. */
   const masks = new Map<Agent, () => void>()
+  /** Live agent-scoped registrations of the init command, one per unindexed agent. */
+  const prompts = new Map<Agent, () => void>()
+  /** Whether the missing command registry was already reported. */
+  let promptless = false
 
   const syncMask = (agent: Agent, hasIndex: boolean): void => {
     indexed.set(agent, hasIndex)
+    syncPrompt(agent, hasIndex)
     const mask = masks.get(agent)
     if (hasIndex) {
       mask?.()
@@ -327,6 +364,132 @@ export function apply(ctx: Context, config: Required<Config>): void {
     if (config.watch) ensureWatched(cwd)
   }
 
+  // ---- index creation ----
+
+  /**
+   * Offer or withdraw the init command for one agent.
+   *
+   * Registered through the agent's own context, the command is scoped to that
+   * session: it appears in the session's command list only while the project
+   * has no index, which is also the fact the Web half asks the user about.
+   */
+  const syncPrompt = (agent: Agent, hasIndex: boolean): void => {
+    const registered = prompts.get(agent)
+    if (hasIndex) {
+      registered?.()
+      prompts.delete(agent)
+      return
+    }
+    if (registered !== undefined) return
+    // `get` reads the registry without the inject requirement and hands back a face whose
+    // caller is the agent's own context, which is what scopes the registration.
+    const registry = agent.ctx.get('commands')
+    if (registry === undefined) {
+      if (!promptless) {
+        promptless = true
+        ctx.logger.warn('dsh-codegraph: no commands service is composed; sessions cannot be offered to create an index')
+      }
+      return
+    }
+    try {
+      prompts.set(agent, registry.register(initCommand))
+    } catch (error: unknown) {
+      ctx.logger.warn(`dsh-codegraph: could not offer "${config.initCommand}" to one session: ${describe(error)}`)
+    }
+  }
+
+  /**
+   * Locate a CLI for a process that may not have inherited the user's shell PATH.
+   *
+   * A GUI-launched Harness often lacks the directories user-installed tools
+   * live in, so a bare name that the inherited PATH cannot resolve is tried
+   * once more against those directories; the matching PATH then reaches the
+   * child process too.
+   */
+  const resolveCli = async (subprocess: SubprocessRuntime, command: string, signal?: AbortSignal): Promise<{ readonly executable: string; readonly env: NodeJS.ProcessEnv }> => {
+    try {
+      return { executable: await subprocess.resolveExecutable(command, undefined, signal), env: {} }
+    } catch (error: unknown) {
+      if (isAbsolute(command) || signal?.aborted === true) throw error
+      const home = homedir()
+      const inherited = process.env.PATH ?? ''
+      const directories = [...USER_BIN_DIRECTORIES.map(directory => join(home, directory)), ...SYSTEM_BIN_DIRECTORIES]
+      const path = [...directories, inherited].filter(entry => entry.length > 0).join(delimiter)
+      try {
+        const executable = await subprocess.resolveExecutable(command, { PATH: path }, signal)
+        return { executable, env: { PATH: path } }
+      } catch {
+        throw error
+      }
+    }
+  }
+
+  /** Run one command of the init flow through the host subprocess seam and keep its output. */
+  const runCommand = (subprocess: SubprocessRuntime): CommandRunner => async (argv, cwd, signal) => {
+    const control = signal === undefined ? lifecycle.signal : AbortSignal.any([lifecycle.signal, signal])
+    const [command, ...args] = argv
+    if (command === undefined) throw new Error('dsh-codegraph: an empty command was requested')
+    const { executable, env } = await resolveCli(subprocess, command, control)
+    const collect = { maxBytes: COMMAND_OUTPUT_BYTES }
+    const handle = subprocess.spawn({
+      argv: [executable, ...args], cwd, signal: control, graceMs: COMMAND_GRACE_MS,
+      stdio: { stdin: 'ignore', stdout: collect, stderr: collect },
+      env: { ...env, NO_COLOR: '1' },
+    })
+    const outcome = await handle.done
+    return {
+      exitCode: outcome.exitCode,
+      signal: outcome.signal,
+      stdout: handle.collected.stdout?.readFrom(0).text ?? '',
+      stderr: handle.collected.stderr?.readFrom(0).text ?? '',
+    }
+  }
+
+  /**
+   * The init command handler: create the index where the session works, keep
+   * it out of Git, and let every agent in that project resolve the tool and
+   * the announcement again.
+   */
+  const createIndex = async (agent: Agent, signal: AbortSignal): Promise<CommandResult> => {
+    const subprocess = ctx.get('subprocess')
+    if (subprocess === undefined) {
+      return { kind: 'error', text: 'CodeGraph index was not created: this Harness composition provides no subprocess service.' }
+    }
+    const cwd = ctx.workingDirectory.get(agent.session)
+    const control = AbortSignal.any([lifecycle.signal, signal])
+    try {
+      const ignore = await ctx.fs.resolve(join(cwd, IGNORE_FILE), { signal: control })
+      // The user asked for this write in the project itself, so it is fenced to that project
+      // rather than to the model's session policy.
+      const policy: SandboxExecutionPolicy = { mode: 'workspace-write', workspaceRoot: cwd }
+      const outcome = await initProject({
+        run: runCommand(subprocess),
+        readIgnore: async () => {
+          if (await ctx.fs.stat(ignore, control) === undefined) return undefined
+          return ctx.fs.readText(ignore, control)
+        },
+        writeIgnore: async content => {
+          await ctx.fs.writeText(ignore, content, undefined, control, policy)
+        },
+      }, { command: [config.codegraphCommand], cwd }, control)
+      if (outcome.kind === 'created') refreshAgents()
+      return { kind: outcome.kind === 'created' ? 'success' : 'error', text: renderInitResult(outcome, cwd) }
+    } catch (error: unknown) {
+      const reason = describe(error)
+      const hint = /not found on PATH|not an executable file/u.test(reason)
+        ? ' Set codegraphCommand to the absolute path of the CodeGraph CLI.'
+        : ''
+      return { kind: 'error', text: `CodeGraph index was not created: ${reason}${hint}` }
+    }
+  }
+
+  /** The command definition; the agent arrives with each invocation, so one object serves every session. */
+  const initCommand: CommandDefinition = {
+    name: config.initCommand,
+    description: INIT_COMMAND_DESCRIPTION,
+    handler: ({ agent, signal }) => createIndex(agent, signal),
+  }
+
   // ---- wiring ----
 
   // Agent creation is awaited by the host, so the first step of every agent
@@ -342,6 +505,8 @@ export function apply(ctx: Context, config: Required<Config>): void {
   ctx.on('agent/disposed', ({ agent }) => {
     masks.get(agent)?.()
     masks.delete(agent)
+    prompts.get(agent)?.()
+    prompts.delete(agent)
     pruneProjects()
   }, { global: true })
 
@@ -375,6 +540,8 @@ export function apply(ctx: Context, config: Required<Config>): void {
     lifecycle.abort(new Error('dsh-codegraph disposed'))
     for (const dispose of masks.values()) dispose()
     masks.clear()
+    for (const dispose of prompts.values()) dispose()
+    prompts.clear()
     for (const cwd of [...projects.keys()]) void closeProject(cwd)
   }, 'dsh-codegraph: release tool masks and directory watchers')
 

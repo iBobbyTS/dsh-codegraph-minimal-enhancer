@@ -70,8 +70,12 @@ test('exposes the plugin contract with documented defaults', () => {
   assert.equal(plugin.name, 'dsh-codegraph')
   assert.deepEqual(plugin.inject, ['agents', 'tools', 'fs', 'workingDirectory', 'systemPrompt'])
   assert.equal(typeof plugin.apply, 'function')
-  assert.deepEqual(plugin.Config({}), { toolName: 'mcp__codegraph__codegraph_explore', serverName: 'codegraph', watch: true })
-  assert.deepEqual(plugin.Config({ toolName: 'custom__explore', serverName: 'graph', watch: false }), { toolName: 'custom__explore', serverName: 'graph', watch: false })
+  assert.deepEqual(plugin.Config({}), {
+    toolName: 'mcp__codegraph__codegraph_explore', serverName: 'codegraph', watch: true, initCommand: 'codegraph-init', codegraphCommand: 'codegraph',
+  })
+  assert.deepEqual(plugin.Config({ toolName: 'custom__explore', serverName: 'graph', watch: false }), {
+    toolName: 'custom__explore', serverName: 'graph', watch: false, initCommand: 'codegraph-init', codegraphCommand: 'codegraph',
+  })
 })
 
 test('names the host sections that carry one MCP server instructions and the resource-server listing', () => {
