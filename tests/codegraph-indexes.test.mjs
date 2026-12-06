@@ -6,8 +6,10 @@ import {
   planInjection,
   renderIndexes,
   scanIndexes,
+  serverSectionName,
   SOURCE_KIND,
   visibleContextText,
+  withoutSection,
 } from '../src/codegraph-indexes.ts'
 import * as plugin from '../src/index.ts'
 
@@ -64,10 +66,28 @@ const message = (role, kind, ...content) => ({ role, source: { kind }, content }
 
 test('exposes the plugin contract with documented defaults', () => {
   assert.equal(plugin.name, 'dsh-codegraph')
-  assert.deepEqual(plugin.inject, ['agents', 'tools', 'fs', 'workingDirectory'])
+  assert.deepEqual(plugin.inject, ['agents', 'tools', 'fs', 'workingDirectory', 'systemPrompt'])
   assert.equal(typeof plugin.apply, 'function')
-  assert.deepEqual(plugin.Config({}), { toolName: 'mcp__codegraph__codegraph_explore', watch: true })
-  assert.deepEqual(plugin.Config({ toolName: 'custom__explore', watch: false }), { toolName: 'custom__explore', watch: false })
+  assert.deepEqual(plugin.Config({}), { toolName: 'mcp__codegraph__codegraph_explore', serverName: 'codegraph', watch: true })
+  assert.deepEqual(plugin.Config({ toolName: 'custom__explore', serverName: 'graph', watch: false }), { toolName: 'custom__explore', serverName: 'graph', watch: false })
+})
+
+test('names the host section that carries one MCP server instructions', () => {
+  assert.equal(serverSectionName('codegraph'), 'mcp:codegraph')
+})
+
+test('drops only the named section from an assembled presentation', () => {
+  const presentation = {
+    sections: [{ name: 'harness', text: 'identity' }, { name: 'mcp:codegraph', text: '### MCP server: codegraph' }, { name: 'tools', text: 'tools' }],
+    contexts: [{ name: 'working-directory:current', text: 'cwd' }],
+    variables: { provider: 'p' },
+  }
+  const filtered = withoutSection(presentation, 'mcp:codegraph')
+  assert.deepEqual(filtered.sections.map(section => section.name), ['harness', 'tools'])
+  assert.deepEqual(filtered.contexts, presentation.contexts, 'contexts stay untouched')
+  assert.deepEqual(filtered.variables, { provider: 'p' }, 'variables stay untouched')
+  assert.equal(presentation.sections.length, 3, 'the incoming assembly is not mutated')
+  assert.equal(withoutSection(presentation, 'mcp:other'), presentation, 'an absent section returns the same object')
 })
 
 test('announces an indexed root alone as ./', async () => {

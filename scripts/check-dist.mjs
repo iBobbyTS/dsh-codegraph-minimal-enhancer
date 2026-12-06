@@ -46,7 +46,7 @@ try {
   const entry = await import(join(scratch, manifest.exports['.']))
   assert.equal(entry.name, manifest.name)
   assert.equal(typeof entry.apply, 'function')
-  assert.deepEqual(entry.inject, ['agents', 'tools', 'fs', 'workingDirectory'])
+  assert.deepEqual(entry.inject, ['agents', 'tools', 'fs', 'workingDirectory', 'systemPrompt'])
   console.log('Verified isolated rebuild, external host imports, packed contents, and Host entry contract.')
 } finally {
   assert.ok(release.startsWith(realpathSync(scratchRoot) + '/check-dist-'))

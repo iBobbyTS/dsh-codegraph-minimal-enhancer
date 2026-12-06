@@ -10,6 +10,7 @@
 
 import { join } from 'node:path'
 import type { FsDirEntry, FsInfo, FsTarget } from '@deepseek-ai/dsh-fs'
+import type { PromptPresentation } from '@deepseek-ai/dsh-system-prompt'
 
 /** Directory operations the scan needs; satisfied by the host `ctx.fs` provider. */
 export interface DirectoryProbe {
@@ -23,6 +24,14 @@ export interface DirectoryProbe {
 
 /** Name of the directory a CodeGraph index lives in. */
 export const INDEX_DIRECTORY = '.codegraph'
+
+/**
+ * Name of the system-prompt section the host registers for one MCP server's
+ * instructions (`### MCP server: <server>`).
+ */
+export function serverSectionName(server: string): string {
+  return `mcp:${server}`
+}
 
 /** Plugin name and the `MessageSourceMap` kind of the context this plugin injects. */
 export const SOURCE_KIND = 'codegraph-indexes'
@@ -87,6 +96,18 @@ export function planInjection(scan: IndexScan, lastVisible: string | undefined):
   const text = scan.indexes.length > 0 ? renderIndexes(scan.indexes) : NO_INDEXES_TEXT
   if (scan.indexes.length === 0 && lastVisible === undefined) return undefined
   return lastVisible === text ? undefined : { text }
+}
+
+/**
+ * Remove one named section from an assembled presentation.
+ *
+ * @param presentation - the assembly handed to the `system-prompt/assemble` waterfall.
+ * @param name - the section to drop.
+ * @returns a presentation without that section, or the same object when it was absent.
+ */
+export function withoutSection(presentation: PromptPresentation, name: string): PromptPresentation {
+  if (!presentation.sections.some(section => section.name === name)) return presentation
+  return { ...presentation, sections: presentation.sections.filter(section => section.name !== name) }
 }
 
 async function isDirectory(probe: DirectoryProbe, path: string, signal?: AbortSignal): Promise<boolean> {

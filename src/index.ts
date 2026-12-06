@@ -5,8 +5,9 @@
  * directory (the root plus its direct subdirectories) unless the model-visible
  * history already carries the current announcement. A new session, a compacted
  * context, and a changed index set therefore each receive it exactly once.
- * Projects without any index lose `codegraph_explore` from the agent's tools;
- * host filesystem watchers keep that decision current while sessions stay open.
+ * Projects without any index lose `codegraph_explore` from the agent's tools and
+ * the server's `### MCP server` instructions from the system prompt; host
+ * filesystem watchers keep that decision current while sessions stay open.
  *
  * @module dsh-codegraph
  */
@@ -17,14 +18,17 @@ import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type { FsTarget } from '@deepseek-ai/dsh-fs'
 import { createUserMessage, type ContextFormed, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import Schema from '@deepseek-ai/schemastery'
 import {
   planInjection,
   scanIndexes,
+  serverSectionName,
   SOURCE_KIND,
   visibleContextText,
+  withoutSection,
   type DirectoryProbe,
   type IndexScan,
 } from './codegraph-indexes.ts'
@@ -37,12 +41,14 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 export const name = 'dsh-codegraph'
-/** Services the plugin reads: agent registry, tool registry, filesystem provider, and session directories. */
-export const inject = ['agents', 'tools', 'fs', 'workingDirectory']
+/** Services the plugin reads: agent registry, tool registry, filesystem provider, session directories, and prompt assembly. */
+export const inject = ['agents', 'tools', 'fs', 'workingDirectory', 'systemPrompt']
 
 export interface Config {
   /** Registered name of the CodeGraph exploration tool that unindexed projects lose. */
   toolName?: string
+  /** MCP server alias whose `### MCP server` instructions unindexed projects lose as well. */
+  serverName?: string
   /** Watch project directories so index changes reach open sessions; otherwise they apply when an agent is created. */
   watch?: boolean
 }
@@ -50,6 +56,8 @@ export interface Config {
 export const Config = Schema.object({
   toolName: Schema.string().default('mcp__codegraph__codegraph_explore')
     .description('Registered name of the CodeGraph exploration tool that unindexed projects lose'),
+  serverName: Schema.string().default('codegraph')
+    .description('MCP server alias whose "### MCP server" instructions unindexed projects lose as well'),
   watch: Schema.boolean().default(true)
     .description('Watch project directories so index changes reach open sessions'),
 })
@@ -75,8 +83,8 @@ interface ProjectWatch {
  * Announce CodeGraph indexes per step and hide the exploration tool where no index exists.
  *
  * The announcement is a durable user-role message, so a compaction that shadows
- * it makes the next step announce again. Tool visibility is decided per agent
- * from its session directory: `tools.restrict` needs the tool to be registered
+ * it makes the next step announce again. Tool visibility and the server's prompt
+ * section are decided per agent from its session directory: `tools.restrict` needs the tool to be registered
  * already and takes effect from the next tool resolution, so it is applied when
  * an agent is created, whenever the tool registry changes, and — through
  * `ctx.fs.watch` — whenever a project's directories change.
@@ -87,11 +95,12 @@ interface ProjectWatch {
 export function apply(ctx: Context, config: Required<Config>): void {
   const probe: DirectoryProbe = ctx.fs
   const toolName = config.toolName
+  const sectionName = serverSectionName(config.serverName)
   const lifecycle = new AbortController()
 
   // ---- tool visibility ----
 
-  /** Whether each agent's project holds an index; the guard denies stale calls of the hidden tool. */
+  /** Whether each agent's project holds an index; hides the tool and its server section, and denies stale calls. */
   const indexed = new WeakMap<Agent, boolean>()
   /** Live `tools.restrict` disposers, one per masked agent. */
   const masks = new Map<Agent, () => void>()
@@ -118,6 +127,14 @@ export function apply(ctx: Context, config: Required<Config>): void {
   ctx.tools.guard(exec => exec.name === toolName && exec.agent !== undefined && indexed.get(exec.agent) === false
     ? HIDDEN_TOOL_REASON
     : undefined)
+
+  // The MCP client registers the server's instructions as one global section; an
+  // unindexed project would otherwise still read that the service is available.
+  ctx.on('system-prompt/assemble', async (assembly, context, next) => {
+    const presented = await next()
+    if (context.agent === undefined || indexed.get(context.agent) !== false) return presented
+    return withoutSection(presented, sectionName)
+  })
 
   // ---- scans ----
 
