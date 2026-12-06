@@ -48,8 +48,11 @@ export interface Observable<T> {
 export interface PromptSource {
   /** Current notice, or null while nothing shows. */
   readonly observable: Observable<Notice | null>
-  /** Ask the Host whether to prompt for a session; each session is asked at most once. */
-  readonly check: (sessionId: string, cwd: string | undefined) => void
+  /**
+   * Ask the Host whether to prompt for a session. A blank session is asked on
+   * every visit; a conversation that has started at most once per activation.
+   */
+  readonly check: (sessionId: string, cwd: string | undefined, blank: boolean) => void
   /** Run the init command for the prompted session and publish its outcome. */
   readonly confirm: () => Promise<void>
   /** Close the prompt; the next session may ask again. */
@@ -96,10 +99,12 @@ async function settle<T>(call: () => Promise<T>): Promise<T | undefined> {
 /**
  * Create the prompt state for one plugin activation.
  *
- * A session is asked about once per activation: the Host's command list
- * already encodes whether the project lacks an index, so no filesystem fact
- * is duplicated here. A muted project, a failed list call, or a session
- * without the command publishes nothing.
+ * The Host's command list already encodes whether the project lacks an index,
+ * so no filesystem fact is duplicated here. A blank session — the "new session"
+ * page, which the Host reuses for every "new session" of a project — is asked
+ * on every visit; a conversation that has started is asked once per activation.
+ * A muted project, a failed list call, or a session without the command
+ * publishes nothing.
  *
  * @param commands - the Host's command Remote.
  * @param storage - where the muted projects persist; undefined disables muting.
@@ -109,14 +114,19 @@ export function createPromptSource(commands: CommandsRemote, storage: MuteStorag
   let notice: Notice | null = null
   let seq = 0
   const listeners = new Set<() => void>()
+  /** Session whose prompt or creation is on screen; a repeated visit of it changes nothing. */
+  let shownFor: string | undefined
+  /** Sessions already asked; once one has started it is not asked again on this page. */
   const asked = new Set<string>()
   const publish = (next: Notice | null): void => {
+    if (next?.kind === 'prompt') shownFor = next.sessionId
+    else if (next?.kind !== 'creating') shownFor = undefined
     notice = next
     for (const listener of listeners) listener()
   }
 
-  const check = (sessionId: string, cwd: string | undefined): void => {
-    if (asked.has(sessionId)) return
+  const check = (sessionId: string, cwd: string | undefined, blank: boolean): void => {
+    if (shownFor === sessionId || (!blank && asked.has(sessionId))) return
     asked.add(sessionId)
     const project = cwd ?? sessionId
     if (mutedProjects(storage).includes(project)) return

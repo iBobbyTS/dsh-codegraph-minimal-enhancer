@@ -4,7 +4,9 @@
  * The Host registers the session command `codegraph-init` for exactly the
  * sessions whose project has no index, so its presence in a session's command
  * list is the one fact this half needs. A session-scoped entry inside the
- * composer card asks the Host once per session; while the command is offered and
+ * composer card asks the Host on every visit of a blank session — the "new
+ * session" page — and once per page of a conversation that has started; while
+ * the command is offered and
  * the user has not muted the project, one frame-wide `shell.overlay` entry
  * asks whether to create the index, closes itself after ten seconds, and runs
  * the command on "yes" — the command row in the conversation reports the
@@ -13,7 +15,7 @@
  * @module dsh-codegraph/client
  */
 
-import { createElement as h, Fragment, useEffect, useState, type CSSProperties, type ReactNode } from 'react'
+import { createElement as h, Fragment, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { createPromptSource, type MuteStorage, type Notice, type PromptSource } from './client-prompt.ts'
 
@@ -45,7 +47,8 @@ interface PromptProps {
 /** Standard seats and injected face of the session-scoped trigger entry. */
 interface TriggerProps {
   readonly sessionId: string
-  readonly useSession: <T>(selector: (session: { readonly openState: string }) => T) => T
+  /** The Session snapshot fields the trigger reads; the Host's snapshot carries more. */
+  readonly useSession: <T>(selector: (session: { readonly openState: string; readonly blank: boolean }) => T) => T
   readonly useSessions: <T>(selector: (list: { readonly byId: Readonly<Record<string, { readonly cwd?: string }>> }) => T) => T
   readonly check: PromptSource['check']
 }
@@ -326,15 +329,24 @@ function InitPrompt({ t, useNotice, confirm, decline, mute, dismiss }: PromptPro
 }
 
 /**
- * Session-scoped trigger under the composer: once the Host has opened the
- * session, ask the Host whether to prompt for it. It renders nothing.
+ * Session-scoped trigger under the composer: on each visit of a Session — the
+ * entry mounts again when the user comes back to it — ask the Host whether to
+ * prompt for it once the Host has opened it. It renders nothing.
  */
 function PromptTrigger({ sessionId, useSession, useSessions, check }: TriggerProps): null {
   const open = useSession(session => session.openState === 'open')
+  // "New session" reuses the blank Session of its project, so the blank flag, not
+  // a fresh Session id, is what tells a return to the new-session page apart.
+  const blank = useSession(session => session.blank)
   const cwd = useSessions(list => list.byId[sessionId]?.cwd)
+  // One ask per visit: the Host re-synchronizing the event stream, or the first
+  // prompt turning the Session into a conversation, must not ask again.
+  const visited = useRef<string | undefined>(undefined)
   useEffect(() => {
-    if (open) check(sessionId, cwd)
-  }, [sessionId, open, cwd, check])
+    if (!open || visited.current === sessionId) return
+    visited.current = sessionId
+    check(sessionId, cwd, blank)
+  }, [sessionId, open, cwd, blank, check])
   return null
 }
 
