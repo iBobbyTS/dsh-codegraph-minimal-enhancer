@@ -1,10 +1,10 @@
 # DSH CodeGraph
 
-在 DeepSeek Harness 会话中宣布当前项目可用的 CodeGraph 索引，在没有索引的项目里把 `mcp__codegraph__codegraph_explore` 从工具列表移除，并弹窗询问是否为该项目创建索引。插件不注册 MCP，只在你确认后运行一次 `codegraph init`。
+在 DeepSeek Harness 会话中宣布当前项目可用的 CodeGraph 索引，在没有索引的项目里把 `mcp__codegraph__codegraph_explore` 从工具列表移除，并弹窗询问是否为该项目创建索引。插件不注册 MCP，只在你确认后运行一次 `codegraph init`，并在每轮对话结束后于后台对已知索引执行 `codegraph sync`。
 
 ## 兼容性
 
-已验证：DSH 0.2.2-rc.5。Desktop 实测：安装后经 HMR 自动挂载，Config 架构与默认值正确；无索引项目的会话中 `mcp__codegraph__codegraph_explore` 已从该会话 agent 的工具列表移除，系统提示不再含 `MCP server: codegraph` 段落；浮窗与触发器两条 Client entry 已在运行中的页面注册。同版本隔离 web Host 中实测了完整流程：新会话弹出浮窗（10 秒自动关闭），点“是”后 `codegraph init` 成功、`.gitignore` 追加 `.codegraph` 并单文件提交、随后 Host 恢复工具与公告，页面再询问时得到“已有索引”、不再弹出，“否，不再提醒”在刷新后保持安静。源码与自动化检查：类型检查、单元测试、隔离重建与打包检查。尚未在 Desktop 实测：浮窗的视觉呈现、有索引项目中的公告注入、压缩后的重新注入，以及目录变化触发的实时更新。需要 Node.js 22 或更高版本（Desktop 自带 runtime 为 24）。工具名或会话目录事件在 0.2.3 中有变化，`engines.dsh` 限定 `>=0.2.2-rc.5 <0.2.3`。
+已验证：DSH 0.2.2-rc.5。Desktop 实测：安装后经 HMR 自动挂载，Config 架构与默认值正确；无索引项目的会话中 `mcp__codegraph__codegraph_explore` 已从该会话 agent 的工具列表移除，系统提示不再含 `MCP server: codegraph` 段落；浮窗与触发器两条 Client entry 已在运行中的页面注册。同版本隔离 web Host 中实测了完整流程：新会话弹出浮窗（10 秒自动关闭），点“是”后 `codegraph init` 成功、`.gitignore` 追加 `.codegraph` 并单文件提交、随后 Host 恢复工具与公告，页面再询问时得到“已有索引”、不再弹出，“否，不再提醒”在刷新后保持安静。源码与自动化检查：类型检查、单元测试、隔离重建与打包检查。后台同步同样在该隔离 web Host 中实测：一轮对话结束约 2 秒后，一个落后一个文件的索引被同步到最新；`codegraph sync` 与一个打开着该项目、持有 `writer.pid` 的 CodeGraph daemon 并存时照常成功。尚未在 Desktop 实测：浮窗的视觉呈现、有索引项目中的公告注入、压缩后的重新注入、目录变化触发的实时更新，以及后台同步。需要 Node.js 22 或更高版本（Desktop 自带 runtime 为 24）。工具名或会话目录事件在 0.2.3 中有变化，`engines.dsh` 限定 `>=0.2.2-rc.5 <0.2.3`。
 
 ## 行为
 
@@ -19,6 +19,18 @@ CodeGraph indexes: ./, backend/, frontend/
 没有索引时，通过 `tools.restrict` 从该会话每个 agent（含子代理）的工具列表移除 `mcp__codegraph__codegraph_explore`，并在系统提示组装时去掉两处由宿主全局注册的内容：该服务器的 `### MCP server: codegraph` 说明段落，以及 `## MCP resource servers` 列表里的 `"codegraph"` 条目（否则模型仍会读到"服务可用"）。限制在 agent 创建时、工具注册表变化时以及项目目录变化时应用；对话里残留的旧调用会被拒绝并得到明确原因。
 
 目录变化通过宿主的 `ctx.fs.watch` 被动感知：本地后端基于 chokidar（macOS FSEvents、Linux inotify），不轮询。它只观察一个目录的直接子项且回调不携带变更详情，所以每个项目使用"根目录 + 每个直接子目录"各一个观察器，收到通知后重新扫描（一次目录列举加每个子目录一次 stat）。`.codegraph` 出现或消失会立即更新工具可见性，公告文本在下一个 step 重新计算。设置 `watch: false` 可关闭观察，此时变化在新 agent 创建时应用。
+
+### 后台同步
+
+CodeGraph 只在它自己的某个进程打开着项目时才同步索引（被 `codegraph_explore` 以 `projectPath` 访问过的 MCP 会话，或 daemon）；没人打开的项目，上一轮留下的改动要等到下次访问才被追平。因此任何 agent（含子代理）一轮对话结束（`agent/status` 进入 `idle`）后，插件在后台执行一次：
+
+- 范围：工作区列表里的每个目录，加上当前打开会话的工作目录；每个目录下根目录与**直接**子目录里的 `.codegraph` 各算一个索引。目录不存在或读不出来（例如未挂载的卷）时跳过，下一轮再试。
+- 时机：结束后先等 2 秒静默窗口，窗口内陆续结束的各轮合并成一次；执行期间又有轮次结束，则在本次结束后补做一次。任何时刻只有一个 `codegraph sync` 在跑。
+- 执行：对每个索引目录顺序运行 `codegraph sync <目录>`（经宿主的 subprocess 服务，`cwd` 为该目录），不占用 agent 的 step。单个 sync 超过 10 分钟会被终止并记录；插件被停用或 Host 退出时在跑的 sync 一并终止。
+- 与 MCP 的关系：CLI 只使用 CodeGraph 写入期间的短锁 `.codegraph/codegraph.lock`，与正在使用该项目的 MCP 进程不冲突；该项目若已有 watcher 在维护，结果就是"已是最新"。
+- 结果：有索引被更新时记一条 info 日志（哪些目录、各多少文件）。某个目录同步失败（例如另一个 CodeGraph 进程正在重建索引）时记一条 warn，同一原因只记一次，该索引仍会在下次有会话打开它时由 CodeGraph 自己追平；CLI 找不到时整轮不执行，并提示设置 `codegraphCommand`。
+
+设置 `syncAfterRound: false` 可关闭。索引已是最新时，每次 sync 的开销只是一个 `codegraph` 进程的启动（本机实测 15 个文件的项目 0.26 秒，1 万 1 千个文件、1 GB 数据库的项目 2.25 秒，峰值内存 115–250 MB）。
 
 ### 创建索引
 
@@ -48,7 +60,8 @@ Desktop 运行中安装的新插件通常由 HMR 直接激活，在 **插件** �
 | `toolName` | `mcp__codegraph__codegraph_explore` | 无索引项目里要移除的工具的注册名 |
 | `serverName` | `codegraph` | MCP 服务器别名；其 `### MCP server` 说明段落一并移除 |
 | `watch` | `true` | 观察项目目录，使索引变化在会话打开期间生效 |
-| `codegraphCommand` | `codegraph` | 创建索引的 CodeGraph CLI；Harness 进程找不到时填绝对路径 |
+| `codegraphCommand` | `codegraph` | 创建并同步索引的 CodeGraph CLI；Harness 进程找不到时填绝对路径 |
+| `syncAfterRound` | `true` | 一轮对话结束后在后台对所有已知索引目录执行 `codegraph sync` |
 
 ## 开发
 
@@ -71,3 +84,6 @@ pnpm check
 - 创建索引在 Host 端执行期间若页面断开，宿主会中止它；索引目录可能只写入了一部分，再次执行即可。
 - 两个路由依赖宿主的 web 服务器与 connection 服务；没有它们的组合（例如 headless）里不会弹出浮窗，公告与工具隐藏照常工作。
 - 在同一个空白会话页上不离开、直接再点"新会话"，宿主复用该会话且页面没有变化，不会重新询问；切到别的会话再回来则会。
+- 后台同步只覆盖工作区列表与在线会话的目录；两者都不包含的项目不会被同步。每个已知索引都会在每轮结束后启动一个 `codegraph` 进程，工作区很多时每轮结束后会有一段后台活动。
+- 是否更新了索引是从 CLI 输出（`Synced N changed files` / `Already up to date`）读出的；CLI 输出格式变化时同步照常执行，只是日志里不再区分。
+- 一轮结束指 agent 进入空闲；Host 退出时被直接销毁、没有经过空闲状态的 agent 不会触发同步。

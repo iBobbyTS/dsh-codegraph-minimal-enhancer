@@ -15,6 +15,11 @@
  * there. The Web half asks the user with a transient prompt and calls them;
  * no command or tool is added to the session.
  *
+ * A round that ends anywhere may have left edits in any of those projects.
+ * CodeGraph only syncs an index while one of its own processes has the project
+ * open, so once the endings settle the plugin runs `codegraph sync` for every
+ * indexed directory the Harness knows, one at a time and off the agent's path.
+ *
  * @module dsh-codegraph
  */
 
@@ -52,6 +57,7 @@ import {
   type DirectoryProbe,
   type IndexScan,
 } from './codegraph-indexes.ts'
+import { collectSyncRoots, createSettledRunner, syncIndexes } from './codegraph-sync.ts'
 import { INIT_PATH, STATUS_PATH, type InitResponse, type StatusResponse } from './shared.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -72,8 +78,10 @@ export interface Config {
   serverName?: string
   /** Watch project directories so index changes reach open sessions; otherwise they apply when an agent is created. */
   watch?: boolean
-  /** CodeGraph CLI that creates the index; an absolute path when the Harness process cannot find it on PATH. */
+  /** CodeGraph CLI that creates and syncs the index; an absolute path when the Harness process cannot find it on PATH. */
   codegraphCommand?: string
+  /** Run `codegraph sync` for every indexed directory the Harness knows in the background after each conversation round. */
+  syncAfterRound?: boolean
 }
 
 export const Config = Schema.object({
@@ -84,7 +92,9 @@ export const Config = Schema.object({
   watch: Schema.boolean().default(true)
     .description('Watch project directories so index changes reach open sessions'),
   codegraphCommand: Schema.string().default('codegraph')
-    .description('CodeGraph CLI that creates the index; an absolute path when the Harness process cannot find it on PATH'),
+    .description('CodeGraph CLI that creates and syncs the index; an absolute path when the Harness process cannot find it on PATH'),
+  syncAfterRound: Schema.boolean().default(true)
+    .description('Sync every indexed directory the Harness knows in the background after each conversation round'),
 })
 
 /** Reason a stale call of the hidden tool receives. */
@@ -95,6 +105,12 @@ const RESCAN_DELAY_MS = 100
 const COMMAND_OUTPUT_BYTES = 16 * 1024
 /** Grace period a spawned command receives to exit after a termination signal. */
 const COMMAND_GRACE_MS = 5000
+/** Quiet window after a round ends before the background sync starts, so endings that arrive together make one pass. */
+const SYNC_SETTLE_MS = 2000
+/** Time one project directory gets to list its indexes; an unmounted volume must not stall the pass. */
+const SYNC_SCAN_TIMEOUT_MS = 5000
+/** Ceiling for one `codegraph sync`; a run that cannot finish in it is terminated and reported. */
+const SYNC_TIMEOUT_MS = 10 * 60 * 1000
 /** Request bodies of the routes are tiny JSON objects; anything larger is hostile. */
 const MAX_BODY_BYTES = 64 * 1024
 /** Directories under the user's home where user-installed CLIs commonly live. */
@@ -387,15 +403,20 @@ export function apply(ctx: Context, config: Required<Config>): void {
     }
   }
 
-  /** Run one command of the init flow through the host subprocess seam and keep its output. */
-  const runCommand = (subprocess: SubprocessRuntime): CommandRunner => async (argv, cwd, signal) => {
+  /** The sentence that tells the user how to name the CLI when the configured one cannot be found. */
+  const cliHint = (reason: string): string =>
+    /not found on PATH|not an executable file/u.test(reason)
+      ? ' Set codegraphCommand to the absolute path of the CodeGraph CLI.'
+      : ''
+
+  /** Start an already resolved program in a directory through the host subprocess seam and keep its output. */
+  const startCommand = async (
+    subprocess: SubprocessRuntime, argv: readonly string[], cwd: string, env: NodeJS.ProcessEnv, signal?: AbortSignal,
+  ) => {
     const control = signal === undefined ? lifecycle.signal : AbortSignal.any([lifecycle.signal, signal])
-    const [command, ...args] = argv
-    if (command === undefined) throw new Error('dsh-codegraph: an empty command was requested')
-    const { executable, env } = await resolveCli(subprocess, command, control)
     const collect = { maxBytes: COMMAND_OUTPUT_BYTES }
     const handle = subprocess.spawn({
-      argv: [executable, ...args], cwd, signal: control, graceMs: COMMAND_GRACE_MS,
+      argv, cwd, signal: control, graceMs: COMMAND_GRACE_MS,
       stdio: { stdin: 'ignore', stdout: collect, stderr: collect },
       env: { ...env, NO_COLOR: '1' },
     })
@@ -406,6 +427,15 @@ export function apply(ctx: Context, config: Required<Config>): void {
       stdout: handle.collected.stdout?.readFrom(0).text ?? '',
       stderr: handle.collected.stderr?.readFrom(0).text ?? '',
     }
+  }
+
+  /** Run one command of the init flow; `argv[0]` is resolved here, so the flow names the CLI as configured. */
+  const runCommand = (subprocess: SubprocessRuntime): CommandRunner => async (argv, cwd, signal) => {
+    const control = signal === undefined ? lifecycle.signal : AbortSignal.any([lifecycle.signal, signal])
+    const [command, ...args] = argv
+    if (command === undefined) throw new Error('dsh-codegraph: an empty command was requested')
+    const { executable, env } = await resolveCli(subprocess, command, control)
+    return startCommand(subprocess, [executable, ...args], cwd, env, signal)
   }
 
   /**
@@ -440,10 +470,76 @@ export function apply(ctx: Context, config: Required<Config>): void {
       return { ok: true }
     } catch (error: unknown) {
       const reason = describe(error)
-      const hint = /not found on PATH|not an executable file/u.test(reason)
-        ? ' Set codegraphCommand to the absolute path of the CodeGraph CLI.'
-        : ''
-      return { ok: false, message: `${reason}${hint}` }
+      return { ok: false, message: `${reason}${cliHint(reason)}` }
+    }
+  }
+
+  // ---- background sync ----
+
+  // CodeGraph brings an index up to date by itself only while one of its processes
+  // has the project open. Edits a round leaves in any other indexed directory would
+  // wait until then, so after the endings of a burst of rounds settle, every index
+  // the Harness knows is synced in the background, one at a time.
+  const warnedSync = new Set<string>()
+  const warnSync = (key: string, message: string): void => {
+    if (warnedSync.has(key)) return
+    warnedSync.add(key)
+    ctx.logger.warn(message)
+  }
+
+  /** Registered workspaces plus the directories of the open sessions: every project directory the Harness can name. */
+  const syncProjects = (): string[] => {
+    const projects = new Set<string>()
+    const registry: unknown = ctx.get('workspaceRegistry')
+    const list = typeof registry === 'object' && registry !== null ? (registry as { list?: unknown }).list : undefined
+    if (typeof list === 'function') {
+      try {
+        const workspaces: readonly unknown[] = list.call(registry)
+        for (const workspace of workspaces) {
+          const path = typeof workspace === 'object' && workspace !== null ? (workspace as { path?: unknown }).path : undefined
+          if (typeof path === 'string' && path !== '') projects.add(path)
+        }
+      } catch (error: unknown) {
+        warnSync('workspaces', `dsh-codegraph: could not list the workspaces whose indexes it syncs in the background: ${describe(error)}`)
+      }
+    }
+    for (const agent of ctx.agents.list()) projects.add(ctx.workingDirectory.get(agent.session))
+    return [...projects]
+  }
+
+  /** Sync every known index once; the result reaches the log, never a session. */
+  const syncKnownIndexes = async (): Promise<void> => {
+    const subprocess = ctx.get('subprocess')
+    if (subprocess === undefined) {
+      warnSync('subprocess', 'dsh-codegraph: this Harness composition provides no subprocess service; indexes are not synced in the background.')
+      return
+    }
+    const roots = await collectSyncRoots(syncProjects(), {
+      scan: (project, signal) => scanIndexes(probe, project, signal),
+      timeoutMs: SYNC_SCAN_TIMEOUT_MS,
+    }, lifecycle.signal)
+    if (roots.length === 0 || lifecycle.signal.aborted) return
+    let cli: { readonly executable: string; readonly env: NodeJS.ProcessEnv }
+    try {
+      cli = await resolveCli(subprocess, config.codegraphCommand, lifecycle.signal)
+    } catch (error: unknown) {
+      if (lifecycle.signal.aborted) return
+      const reason = describe(error)
+      warnSync(`cli:${reason}`, `dsh-codegraph: could not sync indexes in the background: ${reason}.${cliHint(reason)}`)
+      return
+    }
+    const report = await syncIndexes(roots, {
+      command: cli.executable,
+      run: (argv, cwd, signal) => startCommand(subprocess, argv, cwd, cli.env, signal),
+      timeoutMs: SYNC_TIMEOUT_MS,
+    }, lifecycle.signal)
+    if (report.updated.length > 0) {
+      ctx.logger.info(`dsh-codegraph: synced ${report.updated.length} of ${roots.length} known index(es) in the background: `
+        + report.updated.map(({ root, files }) => `${root} (${files} files)`).join(', '))
+    }
+    // A failure is worth a line per cause, not a line per round.
+    for (const { root, reason } of report.failed) {
+      warnSync(`sync:${root}:${reason}`, `dsh-codegraph: could not sync the index in ${JSON.stringify(root)}; a session catches it up when it next opens the project: ${reason}`)
     }
   }
 
@@ -578,6 +674,15 @@ export function apply(ctx: Context, config: Required<Config>): void {
     if (agent !== undefined) void refreshAgent(agent)
     pruneProjects()
   })
+
+  // A round that ends in any session, subagents included, may have left edits in any
+  // indexed directory; the endings of one multi-agent run settle into a single pass.
+  if (config.syncAfterRound) {
+    const syncAfterRound = createSettledRunner(syncKnownIndexes, { delayMs: SYNC_SETTLE_MS, signal: lifecycle.signal })
+    ctx.on('agent/status', ({ status }) => {
+      if (status === 'idle') syncAfterRound.request()
+    }, { global: true })
+  }
 
   ctx.on('agent/pre-step', async ({ agent, signal }, next): Promise<PreStepDecision> => {
     // Downstream listeners (compaction among them) may replace the surface; judge visibility after them.

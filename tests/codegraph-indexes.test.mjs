@@ -72,9 +72,10 @@ test('exposes the plugin contract with documented defaults', () => {
   assert.equal(typeof plugin.apply, 'function')
   assert.deepEqual(plugin.Config({}), {
     toolName: 'mcp__codegraph__codegraph_explore', serverName: 'codegraph', watch: true, codegraphCommand: 'codegraph',
+    syncAfterRound: true,
   })
-  assert.deepEqual(plugin.Config({ toolName: 'custom__explore', serverName: 'graph', watch: false }), {
-    toolName: 'custom__explore', serverName: 'graph', watch: false, codegraphCommand: 'codegraph',
+  assert.deepEqual(plugin.Config({ toolName: 'custom__explore', serverName: 'graph', watch: false, syncAfterRound: false }), {
+    toolName: 'custom__explore', serverName: 'graph', watch: false, codegraphCommand: 'codegraph', syncAfterRound: false,
   })
 })
 
