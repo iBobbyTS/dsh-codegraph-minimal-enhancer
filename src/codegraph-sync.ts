@@ -77,6 +77,8 @@ export interface SyncSurfaces {
   readonly run: SyncRunner
   /** Terminate one sync that has not finished after this long. */
   readonly timeoutMs: number
+  /** Told what became of each index as soon as it is known: the files synced, or why it could not be. */
+  readonly onResult?: (line: string) => void
 }
 
 /** An index whose sync changed files. */
@@ -91,11 +93,12 @@ export interface SyncFailure {
   readonly reason: string
 }
 
-/** What became of each index directory a pass went through. */
+/** What became of the indexes a pass went through. */
 export interface SyncReport {
+  /** Indexes the pass got through; fewer than the number of roots when it was cancelled. */
+  readonly attempted: number
+  /** Indexes whose sync changed files. */
   readonly updated: readonly SyncedIndex[]
-  /** Indexes that were already current, or whose result the CLI did not state. */
-  readonly unchanged: readonly string[]
   readonly failed: readonly SyncFailure[]
 }
 
@@ -134,8 +137,8 @@ function failure(outcome: CommandOutcome, timedOut: boolean, timeoutMs: number):
  * @returns what became of each directory.
  */
 export async function syncIndexes(roots: readonly string[], deps: SyncSurfaces, signal?: AbortSignal): Promise<SyncReport> {
+  let attempted = 0
   const updated: SyncedIndex[] = []
-  const unchanged: string[] = []
   const failed: SyncFailure[] = []
   for (const root of roots) {
     if (signal?.aborted) break
@@ -146,21 +149,30 @@ export async function syncIndexes(roots: readonly string[], deps: SyncSurfaces, 
     try {
       const outcome = await deps.run([deps.command, 'sync', root], root, control)
       if (signal?.aborted) break
+      attempted++
       if (outcome.exitCode !== 0) {
-        failed.push({ root, reason: failure(outcome, limit.signal.aborted, deps.timeoutMs) })
+        const reason = failure(outcome, limit.signal.aborted, deps.timeoutMs)
+        failed.push({ root, reason })
+        deps.onResult?.(`${root}: ${reason}`)
         continue
       }
       const files = syncedFiles(outcome.stdout)
-      if (files !== undefined && files > 0) updated.push({ root, files })
-      else unchanged.push(root)
+      // An output the CLI did not state is counted as current: the sync succeeded.
+      if (files !== undefined && files > 0) {
+        updated.push({ root, files })
+        deps.onResult?.(`${root}: ${files} files synced`)
+      }
     } catch (error: unknown) {
       if (signal?.aborted) break
-      failed.push({ root, reason: error instanceof Error ? error.message : String(error) })
+      attempted++
+      const reason = error instanceof Error ? error.message : String(error)
+      failed.push({ root, reason })
+      deps.onResult?.(`${root}: ${reason}`)
     } finally {
       clearTimeout(timer)
     }
   }
-  return { updated, unchanged, failed }
+  return { attempted, updated, failed }
 }
 
 /** Runs one job each time a burst of requests has settled. */

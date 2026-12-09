@@ -15,10 +15,12 @@
  * there. The Web half asks the user with a transient prompt and calls them;
  * no command or tool is added to the session.
  *
- * A round that ends anywhere may have left edits in any of those projects.
+ * A round that ends may have left edits in the indexes of its session's project.
  * CodeGraph only syncs an index while one of its own processes has the project
  * open, so once the endings settle the plugin runs `codegraph sync` for every
- * indexed directory the Harness knows, one at a time and off the agent's path.
+ * index under each ended round's project, one at a time and off the agent's path.
+ * A pass that updated or failed an index is reported in the host's job list,
+ * where the Host shows background work, so that its result can be seen.
  *
  * @module dsh-codegraph
  */
@@ -57,7 +59,7 @@ import {
   type DirectoryProbe,
   type IndexScan,
 } from './codegraph-indexes.ts'
-import { collectSyncRoots, createSettledRunner, syncIndexes } from './codegraph-sync.ts'
+import { collectSyncRoots, createSettledRunner, syncIndexes, type SyncReport } from './codegraph-sync.ts'
 import { INIT_PATH, STATUS_PATH, type InitResponse, type StatusResponse } from './shared.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -117,6 +119,35 @@ const MAX_BODY_BYTES = 64 * 1024
 const USER_BIN_DIRECTORIES = ['.local/bin', '.cargo/bin', 'go/bin']
 /** System-wide directories outside the PATH a GUI-launched process inherits. */
 const SYSTEM_BIN_DIRECTORIES = ['/opt/homebrew/bin', '/usr/local/bin']
+/** How long a reported record gets to settle; its work is done, so this only bounds a registry slow to mark it. */
+const REPORT_SETTLE_WAIT_MS = 5000
+
+/** The job a reported sync pass registers as in the host's job list. */
+const SYNC_JOB = { kind: 'codegraph', label: 'sync indexes' } as const
+
+/** The part of the host's background-job registry the plugin uses: `ctx.jobs` where the composition provides one. */
+interface JobRegistry {
+  start(spec: {
+    readonly kind: string
+    readonly label: string
+    /** The live session the job belongs to and whose conversation lists it; the registry refuses a job that no session owns. */
+    readonly owner: SessionId
+    run(record: JobRecord): JobHooks
+  }): string
+  /** Collect a job's settlement in the name of its owner, so that no completion notice is left to deliver. */
+  wait(id: string, timeoutMs: number, caller: SessionId): Promise<unknown>
+}
+
+/** How a started job reports while it runs. */
+interface JobRecord {
+  append(text: string): void
+}
+
+/** What a started job hands back: how to stop it, and how it ends. */
+interface JobHooks {
+  cancel(): void
+  done: Promise<{ readonly status: 'completed' | 'killed' | 'failed'; readonly detail: string }>
+}
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -477,9 +508,11 @@ export function apply(ctx: Context, config: Required<Config>): void {
   // ---- background sync ----
 
   // CodeGraph brings an index up to date by itself only while one of its processes
-  // has the project open. Edits a round leaves in any other indexed directory would
-  // wait until then, so after the endings of a burst of rounds settle, every index
-  // the Harness knows is synced in the background, one at a time.
+  // has the project open. Edits a round leaves behind would wait until then, so
+  // after the endings of a burst of rounds settle, every index under each ended
+  // round's project — the directories the announcement lists for it — is synced
+  // in the background, one at a time.
+
   const warnedSync = new Set<string>()
   const warnSync = (key: string, message: string): void => {
     if (warnedSync.has(key)) return
@@ -487,59 +520,124 @@ export function apply(ctx: Context, config: Required<Config>): void {
     ctx.logger.warn(message)
   }
 
-  /** Registered workspaces plus the directories of the open sessions: every project directory the Harness can name. */
-  const syncProjects = (): string[] => {
-    const projects = new Set<string>()
-    const registry: unknown = ctx.get('workspaceRegistry')
-    const list = typeof registry === 'object' && registry !== null ? (registry as { list?: unknown }).list : undefined
-    if (typeof list === 'function') {
-      try {
-        const workspaces: readonly unknown[] = list.call(registry)
-        for (const workspace of workspaces) {
-          const path = typeof workspace === 'object' && workspace !== null ? (workspace as { path?: unknown }).path : undefined
-          if (typeof path === 'string' && path !== '') projects.add(path)
-        }
-      } catch (error: unknown) {
-        warnSync('workspaces', `dsh-codegraph: could not list the workspaces whose indexes it syncs in the background: ${describe(error)}`)
-      }
-    }
-    for (const agent of ctx.agents.list()) projects.add(ctx.workingDirectory.get(agent.session))
-    return [...projects]
+  /** The host's background-job registry, when the composition provides one; a reported pass registers there to be seen. */
+  const jobRegistry = (): JobRegistry | undefined => {
+    const jobs: unknown = ctx.get('jobs')
+    if (typeof jobs !== 'object' || jobs === null) return undefined
+    const { start, wait } = jobs as Partial<JobRegistry>
+    return typeof start === 'function' && typeof wait === 'function' ? jobs as JobRegistry : undefined
   }
 
-  /** Sync every known index once; the result reaches the log, never a session. */
-  const syncKnownIndexes = async (): Promise<void> => {
+  /**
+   * Sync every index under the given projects once and tell `onResult` what became
+   * of each. Without a subprocess service or the CLI nothing runs, and that comes
+   * back as the failure it is. The result reaches the log and the caller.
+   */
+  const syncKnownIndexes = async (projects: readonly string[], signal: AbortSignal, onResult?: (line: string) => void): Promise<SyncReport | undefined> => {
     const subprocess = ctx.get('subprocess')
     if (subprocess === undefined) {
-      warnSync('subprocess', 'dsh-codegraph: this Harness composition provides no subprocess service; indexes are not synced in the background.')
-      return
+      const reason = 'this Harness composition provides no subprocess service.'
+      warnSync('subprocess', `dsh-codegraph: ${reason} Indexes are not synced in the background.`)
+      return { attempted: 0, updated: [], failed: [{ root: '', reason }] }
     }
-    const roots = await collectSyncRoots(syncProjects(), {
-      scan: (project, signal) => scanIndexes(probe, project, signal),
+    const roots = await collectSyncRoots(projects, {
+      scan: (project, scan) => scanIndexes(probe, project, scan),
       timeoutMs: SYNC_SCAN_TIMEOUT_MS,
-    }, lifecycle.signal)
-    if (roots.length === 0 || lifecycle.signal.aborted) return
+    }, signal)
+    if (roots.length === 0 || signal.aborted) return undefined
     let cli: { readonly executable: string; readonly env: NodeJS.ProcessEnv }
     try {
-      cli = await resolveCli(subprocess, config.codegraphCommand, lifecycle.signal)
+      cli = await resolveCli(subprocess, config.codegraphCommand, signal)
     } catch (error: unknown) {
-      if (lifecycle.signal.aborted) return
-      const reason = describe(error)
-      warnSync(`cli:${reason}`, `dsh-codegraph: could not sync indexes in the background: ${reason}.${cliHint(reason)}`)
-      return
+      if (signal.aborted) return undefined
+      const cause = describe(error)
+      const reason = `the CodeGraph CLI could not be started: ${cause}.${cliHint(cause)}`
+      warnSync(`cli:${cause}`, `dsh-codegraph: could not sync indexes in the background: ${reason}`)
+      return { attempted: 0, updated: [], failed: [{ root: config.codegraphCommand, reason }] }
     }
     const report = await syncIndexes(roots, {
       command: cli.executable,
-      run: (argv, cwd, signal) => startCommand(subprocess, argv, cwd, cli.env, signal),
+      run: (argv, cwd, control) => startCommand(subprocess, argv, cwd, cli.env, control),
       timeoutMs: SYNC_TIMEOUT_MS,
-    }, lifecycle.signal)
+      onResult,
+    }, signal)
     if (report.updated.length > 0) {
-      ctx.logger.info(`dsh-codegraph: synced ${report.updated.length} of ${roots.length} known index(es) in the background: `
+      ctx.logger.info(`dsh-codegraph: synced ${report.updated.length} of ${report.attempted} index(es) in the background: `
         + report.updated.map(({ root, files }) => `${root} (${files} files)`).join(', '))
     }
     // A failure is worth a line per cause, not a line per round.
     for (const { root, reason } of report.failed) {
       warnSync(`sync:${root}:${reason}`, `dsh-codegraph: could not sync the index in ${JSON.stringify(root)}; a session catches it up when it next opens the project: ${reason}`)
+    }
+    return report
+  }
+
+  /** The agent in whose session the last round ended; a reported pass belongs to that session. */
+  let sponsor: Agent | undefined
+  /** Working directories of the sessions whose rounds ended since a pass last took them; each is synced as its own project. */
+  const pendingProjects = new Set<string>()
+
+  /**
+   * The session a reported pass is shown in: where the last round ended, or
+   * that subagent's parent, so that the record lands where the user looks.
+   * Undefined when neither is a live agent.
+   */
+  const sponsorOf = (agent: Agent | undefined): Agent | undefined => {
+    const live = (candidate: Agent | undefined): boolean =>
+      candidate !== undefined && ctx.agents.get(candidate.id) !== undefined
+    if (agent === undefined) return undefined
+    if (live(agent) && agent.session.header.origin !== 'subagent') return agent
+    const parent = agent.session.header.parentSession
+    const guardian = parent === undefined ? undefined : ctx.agents.get(parent)
+    if (live(guardian)) return guardian
+    return live(agent) ? agent : undefined
+  }
+
+  /**
+   * Run one pass, then show what came of it where the Host shows background
+   * work. A pass that updated or failed an index leaves a job in the job list
+   * of the session whose round ended, with each index's result as its output;
+   * a pass that found every index current leaves no record, and so does a pass
+   * that failed exactly as the last reported one did. The record wakes no agent.
+   * Without a job registry, or without a live session to show it in, only the log
+   * tells of it.
+   */
+  let reportedFailures: string | undefined
+  const syncAfterRoundEnds = async (): Promise<void> => {
+    // Taken now: a round that ends while this pass runs belongs to the next one.
+    const projects = [...pendingProjects]
+    pendingProjects.clear()
+    const lines: string[] = []
+    const report = await syncKnownIndexes(projects, lifecycle.signal, line => { lines.push(line) })
+    if (report === undefined || lifecycle.signal.aborted || (report.updated.length === 0 && report.failed.length === 0)) return
+    const jobs = jobRegistry()
+    const owner = sponsorOf(sponsor)
+    if (jobs === undefined || owner === undefined) return
+    const failed = report.failed.length > 0
+    // The same failure is news once; it is told again only when it changes or clears and returns.
+    const failures = report.failed.map(({ root, reason }) => `${root}: ${reason}`).join('\n')
+    if (failed && failures === reportedFailures) return
+    reportedFailures = failed ? failures : undefined
+    const outcome = !failed
+      ? { status: 'completed' as const, detail: `${report.updated.length} of ${report.attempted} indexes updated` }
+      : report.attempted === 0
+        ? { status: 'failed' as const, detail: report.failed[0].reason }
+        : { status: 'failed' as const, detail: `${report.failed.length} of ${report.attempted} indexes could not be synced` }
+    try {
+      const id = jobs.start({
+        ...SYNC_JOB,
+        owner: owner.id,
+        // The work is done already: the record exists to be read, not followed.
+        run: record => {
+          for (const line of lines) record.append(`${line}\n`)
+          return { cancel: () => {}, done: Promise.resolve(outcome) }
+        },
+      })
+      // A settlement nobody collects is announced to the owning session as a notice
+      // that wakes its agent; the model never started this job and holds no id for it.
+      void jobs.wait(id, REPORT_SETTLE_WAIT_MS, owner.id).catch(() => {})
+    } catch (error: unknown) {
+      warnSync('jobs', `dsh-codegraph: the job list refused to show a background sync result (${describe(error)}).`)
     }
   }
 
@@ -675,12 +773,16 @@ export function apply(ctx: Context, config: Required<Config>): void {
     pruneProjects()
   })
 
-  // A round that ends in any session, subagents included, may have left edits in any
-  // indexed directory; the endings of one multi-agent run settle into a single pass.
+  // A round that ends, a subagent's included, may have left edits in the indexes of
+  // its own project; the endings of one multi-agent run settle into a single pass,
+  // shown in the session whose round ended last.
   if (config.syncAfterRound) {
-    const syncAfterRound = createSettledRunner(syncKnownIndexes, { delayMs: SYNC_SETTLE_MS, signal: lifecycle.signal })
-    ctx.on('agent/status', ({ status }) => {
-      if (status === 'idle') syncAfterRound.request()
+    const syncAfterRound = createSettledRunner(syncAfterRoundEnds, { delayMs: SYNC_SETTLE_MS, signal: lifecycle.signal })
+    ctx.on('agent/status', ({ agent, status }) => {
+      if (status !== 'idle') return
+      sponsor = agent
+      pendingProjects.add(ctx.workingDirectory.get(agent.session))
+      syncAfterRound.request()
     }, { global: true })
   }
 

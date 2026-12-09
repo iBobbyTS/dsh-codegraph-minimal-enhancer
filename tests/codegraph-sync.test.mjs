@@ -72,18 +72,28 @@ test('syncs each index in turn and reports what became of it', async () => {
     }
     return ok(UPDATED)
   }
-  const report = await syncIndexes(['/a', '/b', '/c', '/d', '/e', '/f'], { command: '/bin/codegraph', run, timeoutMs: 300 })
+  const results = []
+  const report = await syncIndexes(['/a', '/b', '/c', '/d', '/e', '/f'], {
+    command: '/bin/codegraph', run, timeoutMs: 300, onResult: line => { results.push(line) },
+  })
   assert.equal(peak, 1, 'one sync at a time')
   assert.deepEqual(calls, ['/a', '/b', '/c', '/d', '/e', '/f'].map(root => [`/bin/codegraph sync ${root}`, root]))
   assert.deepEqual(report, {
+    attempted: 6,
     updated: [{ root: '/a', files: 3 }, { root: '/f', files: 3 }],
-    unchanged: ['/b'],
     failed: [
       { root: '/c', reason: 'exit code 1: \u2716 Failed to sync: CodeGraph database is locked by another process (PID 7). If this is stale, run codegraph unlock' },
       { root: '/d', reason: 'spawn ENOENT' },
       { root: '/e', reason: 'no result within 300 ms' },
     ],
   })
+  assert.deepEqual(results, [
+    '/a: 3 files synced',
+    '/c: exit code 1: \u2716 Failed to sync: CodeGraph database is locked by another process (PID 7). If this is stale, run codegraph unlock',
+    '/d: spawn ENOENT',
+    '/e: no result within 300 ms',
+    '/f: 3 files synced',
+  ], 'each index reports as soon as it is known; one that was already current says nothing')
 })
 
 test('a pass that is cancelled reports nothing about the command it was waiting for', async () => {
@@ -97,7 +107,7 @@ test('a pass that is cancelled reports nothing about the command it was waiting 
   const reached = []
   const report = await syncIndexes(['/a', '/b'], { command: 'codegraph', run: async (...args) => { reached.push(args[1]); return run(...args) }, timeoutMs: 5000 }, cancel.signal)
   assert.deepEqual(reached, ['/a'], 'the pass stops with its cancelled command')
-  assert.deepEqual(report, { updated: [], unchanged: [], failed: [] })
+  assert.deepEqual(report, { attempted: 0, updated: [], failed: [] })
 })
 
 test('runs once after a burst settles and once more for requests that arrive during a run', async () => {
