@@ -3,12 +3,14 @@
  *
  * Host-free at runtime: the filesystem is reached through the small
  * {@link DirectoryProbe} surface that the host `ctx.fs` provider satisfies,
- * so this logic is testable against an in-memory tree.
+ * so this logic is testable against an in-memory tree. The one exception is
+ * the kernel name read from `/proc/version` to recognise WSL.
  *
  * @module dsh-codegraph/codegraph-indexes
  */
 
-import { join } from 'node:path'
+import { readFileSync } from 'node:fs'
+import { isAbsolute, join } from 'node:path'
 import type { FsDirEntry, FsInfo, FsTarget } from '@deepseek-ai/dsh-fs'
 import type { PromptPresentation } from '@deepseek-ai/dsh-system-prompt'
 
@@ -22,8 +24,66 @@ export interface DirectoryProbe {
   listDir(target: FsTarget, signal?: AbortSignal): Promise<FsDirEntry[]>
 }
 
-/** Name of the directory a CodeGraph index lives in. */
+/** Name of the directory a CodeGraph index lives in, unless `CODEGRAPH_DIR` or a WSL Windows drive picks another. */
 export const INDEX_DIRECTORY = '.codegraph'
+/** Directory a fresh project on a Windows drive under WSL gets, so it never shares an index with Windows CodeGraph. */
+export const WSL_INDEX_DIRECTORY = '.codegraph-wsl'
+/** File that holds the index; a data directory without it is not an index. */
+export const INDEX_DATABASE = 'codegraph.db'
+
+/** Facts of the Host that decide where CodeGraph keeps an index under a project. */
+export interface IndexEnvironment {
+  /** The variables the CodeGraph CLI reads; `CODEGRAPH_DIR` renames the data directory. */
+  readonly env: Readonly<Record<string, string | undefined>>
+  /** Whether the Host runs inside WSL, where a project on a Windows drive keeps its index apart from Windows. */
+  readonly wsl: boolean
+}
+
+/**
+ * Whether a process runs inside WSL, by the signals CodeGraph uses: the WSL
+ * variables first, then the kernel name in `/proc/version`.
+ *
+ * @param env - the process variables.
+ * @param platform - `process.platform`.
+ * @param procVersion - text of `/proc/version`, or undefined where it does not exist.
+ */
+export function isWsl(env: IndexEnvironment['env'], platform: string, procVersion: string | undefined): boolean {
+  if (platform !== 'linux') return false
+  if (env.WSL_DISTRO_NAME || env.WSL_INTEROP) return true
+  const version = procVersion?.toLowerCase() ?? ''
+  return version.includes('microsoft') || version.includes('wsl')
+}
+
+/**
+ * Whether CodeGraph honors a `CODEGRAPH_DIR` value: a plain directory name,
+ * so the index stays in the project. One with a separator, a traversal, or an
+ * absolute path is ignored in favor of the default.
+ */
+export function isDataDirName(name: string): boolean {
+  return name !== '.' && !name.includes('..') && !name.includes('/') && !name.includes('\\') && !isAbsolute(name)
+}
+
+let hostWsl: boolean | undefined
+
+/** The environment CodeGraph runs under from this Host: its variables, and whether it is inside WSL. */
+export function hostEnvironment(): IndexEnvironment {
+  hostWsl ??= isWsl(process.env, process.platform, procVersion())
+  return { env: process.env, wsl: hostWsl }
+}
+
+function procVersion(): string | undefined {
+  if (process.platform !== 'linux') return undefined
+  try {
+    return readFileSync('/proc/version', 'utf8')
+  } catch {
+    return undefined
+  }
+}
+
+/** True for a WSL Windows-drive mount such as `/mnt/c` or `/mnt/d/project`, and nothing else. */
+function isWindowsDriveMount(project: string): boolean {
+  return /^\/mnt\/[a-z](\/|$)/i.test(project.replaceAll('\\', '/'))
+}
 
 /**
  * Name of the system-prompt section the host registers for one MCP server's
@@ -54,7 +114,7 @@ export function renderIndexes(indexes: readonly string[]): string {
 }
 
 /** Superseding announcement for a project whose indexes all disappeared after being announced. */
-export const NO_INDEXES_TEXT = 'CodeGraph indexes: none. No .codegraph directory was found in this project, '
+export const NO_INDEXES_TEXT = 'CodeGraph indexes: none. This project holds no CodeGraph index (no codegraph.db in its data directory), '
   + 'so the codegraph_explore tool is unavailable.'
 
 /** A conversation message reduced to the fields the context lookup reads. */
@@ -143,41 +203,84 @@ export function withoutResourceServer(text: string, server: string): string {
   return kept.length === 0 ? '' : `${match[1]}${JSON.stringify(kept)}.`
 }
 
-async function isDirectory(probe: DirectoryProbe, path: string, signal?: AbortSignal): Promise<boolean> {
+/** Metadata of a path, or undefined when it is absent or cannot be reached; cancellation still propagates. */
+async function statOf(probe: DirectoryProbe, path: string, signal?: AbortSignal): Promise<FsInfo | undefined> {
   try {
     const target = await probe.resolve(path, { signal })
-    return (await probe.stat(target, signal))?.type === 'directory'
+    return await probe.stat(target, signal)
   } catch (error: unknown) {
     // An unreadable or vanished path holds no index; cancellation still propagates.
     signal?.throwIfAborted()
     void error
-    return false
+    return undefined
   }
+}
+
+const isDirectory = async (probe: DirectoryProbe, path: string, signal?: AbortSignal): Promise<boolean> =>
+  (await statOf(probe, path, signal))?.type === 'directory'
+
+const exists = async (probe: DirectoryProbe, path: string, signal?: AbortSignal): Promise<boolean> =>
+  (await statOf(probe, path, signal)) !== undefined
+
+/**
+ * Name of the data directory CodeGraph uses under one project, decided the way
+ * its own `getCodeGraphDir` does. A valid `CODEGRAPH_DIR` wins. Otherwise a
+ * project on a Windows drive under WSL keeps its index apart from Windows
+ * CodeGraph: its WSL directory when it has one, the default when an index was
+ * built before the two were split, and otherwise a fresh WSL directory.
+ * Everywhere else it is the plain default.
+ */
+async function dataDirectory(probe: DirectoryProbe, project: string, environment: IndexEnvironment, signal?: AbortSignal): Promise<string> {
+  const override = environment.env.CODEGRAPH_DIR?.trim()
+  if (override) return isDataDirName(override) ? override : INDEX_DIRECTORY
+  if (!environment.wsl || !isWindowsDriveMount(project)) return INDEX_DIRECTORY
+  if (await isDirectory(probe, join(project, WSL_INDEX_DIRECTORY), signal)) return WSL_INDEX_DIRECTORY
+  if (await exists(probe, join(project, INDEX_DIRECTORY, INDEX_DATABASE), signal)) return INDEX_DIRECTORY
+  return WSL_INDEX_DIRECTORY
+}
+
+/**
+ * Whether a project holds an index, by the two facts CodeGraph requires before
+ * it looks inside the database: the data directory is a directory, and it holds
+ * `codegraph.db`. A directory without the database (a checkout that only
+ * carried the directory's own `.gitignore`, an interrupted `init`) is not an
+ * index. Whether the database carries the schema is left to CodeGraph.
+ */
+async function hasIndex(probe: DirectoryProbe, project: string, environment: IndexEnvironment, signal?: AbortSignal): Promise<boolean> {
+  const directory = await dataDirectory(probe, project, environment, signal)
+  if (!(await isDirectory(probe, join(project, directory), signal))) return false
+  return exists(probe, join(project, directory, INDEX_DATABASE), signal)
 }
 
 /**
  * Find every CodeGraph index under one project directory: the root itself and
  * each direct subdirectory. Deeper nesting is not discovered.
  *
+ * A project counts as indexed by the two facts CodeGraph requires before it
+ * looks inside the database; see {@link hasIndex}.
+ *
  * @param probe - host filesystem provider.
  * @param cwd - absolute project directory.
  * @param signal - cancels the scan.
+ * @param environment - where the Host runs; defaults to this process.
  * @returns the indexed roots in announcement order.
  * @throws when the project directory itself cannot be listed, so callers can
  *   tell "no index" apart from "unknown".
  */
-export async function scanIndexes(probe: DirectoryProbe, cwd: string, signal?: AbortSignal): Promise<IndexScan> {
+export async function scanIndexes(
+  probe: DirectoryProbe, cwd: string, signal?: AbortSignal, environment: IndexEnvironment = hostEnvironment(),
+): Promise<IndexScan> {
   signal?.throwIfAborted()
   const root = await probe.resolve(cwd, { signal })
   const [rootIndexed, entries] = await Promise.all([
-    isDirectory(probe, join(cwd, INDEX_DIRECTORY), signal),
+    hasIndex(probe, cwd, environment, signal),
     probe.listDir(root, signal),
   ])
   signal?.throwIfAborted()
   // Files cannot hold an index. Every other direct child is probed so that a
   // symlinked directory is followed by `resolve` rather than filtered by its listing type.
   const names = entries.filter(entry => entry.type !== 'file').map(entry => entry.name).sort()
-  const indexed = await Promise.all(names.map(name => isDirectory(probe, join(cwd, name, INDEX_DIRECTORY), signal)))
+  const indexed = await Promise.all(names.map(name => hasIndex(probe, join(cwd, name), environment, signal)))
   signal?.throwIfAborted()
   const indexes: string[] = []
   if (rootIndexed) indexes.push('./')

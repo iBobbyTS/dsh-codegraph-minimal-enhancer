@@ -8,7 +8,11 @@
 
 ## 行为
 
-每个模型 step 之前，插件扫描会话的工作目录：根目录下的 `.codegraph` 记为 `./`，每个**直接**子目录下的 `.codegraph` 记为 `name/`（按名称排序；不发现更深层嵌套的索引）。扫描结果与模型当前可见的历史比较，仅在下列文本尚未可见时注入一条上下文：
+每个模型 step 之前，插件扫描会话的工作目录：根目录有索引记为 `./`，每个**直接**子目录有索引记为 `name/`（按名称排序；不发现更深层嵌套的索引）。
+
+有无索引按 CodeGraph 自己判断是否已初始化的前两步来定：数据目录存在且是目录，并且其中有 `codegraph.db`。数据目录默认叫 `.codegraph`，`CODEGRAPH_DIR` 可以给它改名（只接受单纯的目录名，其余取值按 CodeGraph 的做法忽略）；在 WSL 里位于 Windows 盘上的项目（`/mnt/c/`…）沿用 CodeGraph 的隔离规则，取 `.codegraph-wsl`，没有它且 `.codegraph/codegraph.db` 已存在时取 `.codegraph`。只有目录没有数据库不算有索引，例如只带着 `.codegraph/.gitignore` 的检出；数据库里有没有表不检查。
+
+扫描结果与模型当前可见的历史比较，仅在下列文本尚未可见时注入一条上下文：
 
 ```text
 CodeGraph indexes: ./, backend/, frontend/
@@ -18,13 +22,13 @@ CodeGraph indexes: ./, backend/, frontend/
 
 没有索引时，通过 `tools.restrict` 从该会话每个 agent（含子代理）的工具列表移除 `mcp__codegraph__codegraph_explore`，并在系统提示组装时去掉两处由宿主全局注册的内容：该服务器的 `### MCP server: codegraph` 说明段落，以及 `## MCP resource servers` 列表里的 `"codegraph"` 条目（否则模型仍会读到"服务可用"）。限制在 agent 创建时、工具注册表变化时以及项目目录变化时应用；对话里残留的旧调用会被拒绝并得到明确原因。
 
-目录变化通过宿主的 `ctx.fs.watch` 被动感知：本地后端基于 chokidar（macOS FSEvents、Linux inotify），不轮询。它只观察一个目录的直接子项且回调不携带变更详情，所以每个项目使用"根目录 + 每个直接子目录"各一个观察器，收到通知后重新扫描（一次目录列举加每个子目录一次 stat）。`.codegraph` 出现或消失会立即更新工具可见性，公告文本在下一个 step 重新计算。设置 `watch: false` 可关闭观察，此时变化在新 agent 创建时应用。
+目录变化通过宿主的 `ctx.fs.watch` 被动感知：本地后端基于 chokidar（macOS FSEvents、Linux inotify），不轮询。它只观察一个目录的直接子项且回调不携带变更详情，所以每个项目使用"根目录 + 每个直接子目录"各一个观察器，收到通知后重新扫描（一次目录列举加每个子目录一次 stat）。数据目录出现或消失会立即更新工具可见性；数据库在目录里晚些出现（`codegraph init` 进行中）则在下一个 step 生效。公告文本在下一个 step 重新计算。设置 `watch: false` 可关闭观察，此时变化在新 agent 创建时应用。
 
 ### 后台同步
 
 CodeGraph 只在它自己的某个进程打开着项目时才同步索引（被 `codegraph_explore` 以 `projectPath` 访问过的 MCP 会话，或 daemon）；没人打开的项目，上一轮留下的改动要等到下次访问才被追平。因此任何 agent（含子代理）一轮对话结束（`agent/status` 进入 `idle`）后，插件在后台执行一次：
 
-- 范围：工作区列表里的每个目录，加上当前打开会话的工作目录；每个目录下根目录与**直接**子目录里的 `.codegraph` 各算一个索引。目录不存在或读不出来（例如未挂载的卷）时跳过，下一轮再试。
+- 范围：工作区列表里的每个目录，加上当前打开会话的工作目录；每个目录下根目录与**直接**子目录里的索引各算一个。目录不存在或读不出来（例如未挂载的卷）时跳过，下一轮再试。
 - 时机：结束后先等 2 秒静默窗口，窗口内陆续结束的各轮合并成一次；执行期间又有轮次结束，则在本次结束后补做一次。任何时刻只有一个 `codegraph sync` 在跑。
 - 执行：对每个索引目录顺序运行 `codegraph sync <目录>`（经宿主的 subprocess 服务，`cwd` 为该目录），不占用 agent 的 step。单个 sync 超过 10 分钟会被终止并记录；插件被停用或 Host 退出时在跑的 sync 一并终止。
 - 与 MCP 的关系：CLI 只使用 CodeGraph 写入期间的短锁 `.codegraph/codegraph.lock`，与正在使用该项目的 MCP 进程不冲突；该项目若已有 watcher 在维护，结果就是"已是最新"。
@@ -75,7 +79,9 @@ pnpm check
 
 ## 已知限制
 
-- 只发现根目录与直接子目录的 `.codegraph`，与公告格式一致。
+- 只发现根目录与直接子目录的索引，与公告格式一致。
+- 是否初始化只看数据目录和 `codegraph.db` 在不在，不像 CodeGraph 那样检查数据库里有 `nodes` 表；空的或坏的数据库也算有索引，留给 `codegraph_explore` 自己报错。
+- 创建索引时写进 `.gitignore` 的始终是 `.codegraph`；设置了 `CODEGRAPH_DIR` 时忽略规则需要自己处理。
 - 不支持 watch 的文件系统后端（例如 ssh）会记录一次警告，索引变化改为在会话的下一个 step 或新 agent 时应用。
 - 工具移除按 agent 作用域进行，不同项目目录的会话互不影响。
 - 资源服务器列表的改写依赖 rc.5 `dsh-mcp-resources` 的段落文本格式；模板不匹配时原样保留，只会失去隐藏，不影响提示内容。
